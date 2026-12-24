@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environnement uv
+.venv/
+.env
+
+# Outils
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Données MIND (racine uniquement, pas src/newsrec/data/)
+/data/*
+!/data/README.md
+
+# Embeddings, checkpoints, logs d'entraînement
+*.npy
+*.npz
+*.pt
+*.ckpt
+checkpoints/
+runs/
+wandb/
+
+# LaTeX (fichiers de compilation)
+report/*.aux
+report/*.bbl
+report/*.blg
+report/*.fdb_latexmk
+report/*.fls
+report/*.log
+report/*.out
+report/*.synctex.gz
+report/*.toc
+
+# Éditeurs / OS
+.vscode/
+.idea/
+.DS_Store

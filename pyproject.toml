@@ -1,0 +1,39 @@
+[project]
+name = "text-aware-news-rec"
+version = "0.1.0"
+description = "Text-aware news recommendation for articles with few or no clicks, on MIND-small."
+readme = "README.md"
+authors = [{ name = "younes-oudina" }]
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "torch>=2.16.0",
+]
+
+[project.scripts]
+prepare-data = "newsrec.data.mind:main"   # uv run prepare-data : prétraitement + résumé
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "newsrec"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    "nbconvert>=7.18.0",
+    "nbformat>=5.11.1",
+]
+
+# PyTorch CPU (pas de GPU NVIDIA sur cette machine) : wheels bien plus légers que la version CUDA.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
