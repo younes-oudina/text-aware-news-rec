@@ -13,7 +13,9 @@ beautifulsoup4==4.15.0
 cffi==2.1.1 ; implementation_name == 'pypy'
     # via pyzmq
 colorama==0.4.6 ; sys_platform == 'win32'
-    # via ipython
+    # via
+    #   ipython
+    #   pytest
 comm==0.2.3
     # via ipykernel
 contourpy==1.4.0
@@ -34,6 +36,8 @@ fonttools==4.69.1
     # via matplotlib
 fsspec==2026.9.0
     # via torch
+iniconfig==2.3.1
+    # via pytest
 ipykernel==7.4.0
 ipython==9.19.1
     # via ipykernel
@@ -100,6 +104,7 @@ packaging==26.4
     #   ipykernel
     #   matplotlib
     #   nbconvert
+    #   pytest
 pandas==3.1.2
     # via text-aware-news-rec
 pandocfilters==1.5.1
@@ -112,6 +117,8 @@ pillow==13.0.0
     # via matplotlib
 platformdirs==4.16.0
     # via jupyter-core
+pluggy==1.7.0
+    # via pytest
 prompt-toolkit==3.0.53
     # via ipython
 psutil==7.2.2 ; sys_platform != 'android' and sys_platform != 'cygwin' and sys_platform != 'emscripten'
@@ -127,8 +134,10 @@ pygments==2.21.1
     #   ipython
     #   ipython-pygments-lexers
     #   nbconvert
+    #   pytest
 pyparsing==3.3.4
     # via matplotlib
+pytest==9.2.0
 python-dateutil==4.0.0
     # via
     #   jupyter-client
