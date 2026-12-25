@@ -1,0 +1,133 @@
+"""Évaluation d'un modèle sur valid ou test : AUC, MRR, nDCG@5, nDCG@10, en tout et par groupe.
+
+Pas de négatifs tirés : un exemple = une impression avec TOUS ses candidats.
+Le modèle s'appelle comme à l'entraînement : model(history, history_mask, candidates) -> (B, C).
+
+    clicks = train_clicks(data.train)
+    evaluate_model(model, data.valid, news_index, clicks)
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from newsrec.data.mind import to_long
+from newsrec.data.sampling import pad
+from newsrec.metrics import evaluate, evaluate_by_group
+
+# Groupes de popularité (clics dans le train), comme dans le notebook 01
+BINS = [-1, 0, 5, 20, 100, np.inf]
+GROUPS = ["0", "1–5", "6–20", "21–100", "> 100"]
+
+
+class EvalDataset(Dataset):
+    """Un exemple par impression : l'historique, tous les candidats et leurs étiquettes."""
+
+    def __init__(self, behaviors: pd.DataFrame, news_index: dict[str, int],
+                 history_length: int | None = None):
+        def to_idx(ids):
+            return np.array([news_index[n] for n in ids], dtype=np.int64)
+
+        self.histories = [to_idx(h) for h in behaviors["history"]]
+        self.candidates = [to_idx(c) for c in behaviors["candidates"]]
+        self.labels = [np.array(y, dtype=np.int64) for y in behaviors["labels"]]
+
+        # par défaut : la taille du plus long historique (comme TrainDataset)
+        if history_length is None:
+            history_length = max(1, max(len(h) for h in self.histories))
+        self.history_length = history_length
+
+    def __len__(self) -> int:
+        return len(self.candidates)
+
+    def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
+        history, history_mask = pad(self.histories[i], self.history_length)
+        candidates = torch.as_tensor(self.candidates[i])
+        labels = torch.as_tensor(self.labels[i])
+        return {"history": history, "history_mask": history_mask,
+                "candidates": candidates, "labels": labels}
+
+
+def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    """Met des impressions de tailles différentes dans un même batch (complétées par des 0)."""
+    B = len(batch)
+    C = max(len(item["candidates"]) for item in batch)   # le plus grand nombre de candidats
+
+    candidates = torch.zeros(B, C, dtype=torch.long)
+    labels = torch.zeros(B, C, dtype=torch.long)
+    for b, item in enumerate(batch):
+        n = len(item["candidates"])
+        candidates[b, :n] = item["candidates"]
+        labels[b, :n] = item["labels"]
+
+    return {
+        "history": torch.stack([item["history"] for item in batch]),             # (B, L)
+        "history_mask": torch.stack([item["history_mask"] for item in batch]),   # (B, L)
+        "candidates": candidates,                                                # (B, C)
+        "candidates_mask": candidates != 0,      # (B, C) les articles sont numérotés à partir de 1
+        "labels": labels,                                                        # (B, C)
+    }
+
+
+def score_impressions(model: nn.Module, behaviors: pd.DataFrame, news_index: dict[str, int],
+                      batch_size: int = 64, history_length: int | None = None) -> pd.DataFrame:
+    """to_long(behaviors) avec une colonne "score" : la note du modèle pour chaque candidat."""
+    dataset = EvalDataset(behaviors, news_index, history_length)
+    loader = DataLoader(dataset, batch_size=batch_size, collate_fn=collate)   # sans shuffle : même ordre
+
+    was_training = model.training
+    model.eval()
+
+    scores = []
+    with torch.no_grad():
+        for batch in loader:
+            s = model(batch["history"], batch["history_mask"], batch["candidates"])   # (B, C)
+            scores.append(s[batch["candidates_mask"]])   # on retire le padding, ligne par ligne
+
+    model.train(was_training)   # on remet le modèle dans son mode d'origine
+
+    long = to_long(behaviors)
+    long["score"] = torch.cat(scores).numpy()
+    return long
+
+
+def train_clicks(behaviors: pd.DataFrame) -> pd.Series:
+    """Clics de chaque article : dans les impressions + dans les historiques (une fois par utilisateur)."""
+    long = to_long(behaviors)
+    clicked = long[long["label"] == 1]
+    clicks_impressions = clicked["news_id"].value_counts()
+
+    # l'historique est répété à chaque impression du même utilisateur : on le prend une seule fois
+    histories = behaviors.drop_duplicates("user_id")["history"]
+    clicks_history = histories.explode().dropna().value_counts()
+
+    clicks = clicks_impressions.add(clicks_history, fill_value=0)
+    return clicks.astype(int)
+
+
+def click_groups(news_ids: pd.Series, clicks: pd.Series) -> pd.Series:
+    """Groupe de popularité de chaque article ("0", "1–5", …), rangé dans l'ordre de GROUPS."""
+    n = news_ids.map(clicks).fillna(0)   # un article absent de clicks : 0 clic
+    groups = pd.cut(n, BINS, labels=GROUPS)
+    return groups
+
+
+def evaluate_model(model: nn.Module, behaviors: pd.DataFrame, news_index: dict[str, int],
+                   clicks: pd.Series | None = None, batch_size: int = 64,
+                   history_length: int | None = None, seed: int = 0) -> pd.DataFrame:
+    """Métriques sur toutes les impressions (ligne "tous"), puis par groupe si clicks est donné."""
+    long = score_impressions(model, behaviors, news_index, batch_size, history_length)
+
+    result = evaluate(long, seed=seed).to_frame("tous").T   # une seule ligne : "tous"
+
+    if clicks is not None:
+        long["groupe"] = click_groups(long["news_id"], clicks)
+        by_group = evaluate_by_group(long, "groupe", seed=seed)
+        result = pd.concat([result, by_group])
+
+    result["impressions"] = result["impressions"].astype(int)
+    return result
