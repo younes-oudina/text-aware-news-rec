@@ -209,3 +209,26 @@ def test_evaluate_model_barre_de_progression(capsys):
 def test_evaluate_model_sans_barre(capsys):
     evaluate_model(FakeModel(), make_behaviors(), NEWS_INDEX, desc=None)
     assert capsys.readouterr().err == ""
+
+
+# --- device (CPU ou GPU) ------------------------------------------------------------------
+
+class DeviceSpy(FakeModel):
+    """Le FakeModel, qui note en plus le device de ses entrées."""
+
+    def __init__(self):
+        super().__init__()
+        self.devices = set()
+
+    def forward(self, history, history_mask, candidates):
+        self.devices |= {history.device.type, history_mask.device.type, candidates.device.type}
+        return torch.tensor(EXPECTED_SCORES[:1]).expand(candidates.shape)   # scores sur le CPU
+
+
+def test_score_impressions_envoie_le_batch_sur_le_device_du_modele(monkeypatch):
+    # "meta" joue le rôle du GPU : le modèle est censé y être, le batch doit y aller aussi
+    monkeypatch.setattr("newsrec.evaluate.model_device", lambda model: torch.device("meta"))
+    model = DeviceSpy()
+    long = score_impressions(model, make_behaviors(), NEWS_INDEX)
+    assert model.devices == {"meta"}
+    assert len(long) == len(EXPECTED_SCORES)                  # les scores reviennent sur le CPU

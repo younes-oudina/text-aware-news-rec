@@ -1,0 +1,13 @@
+# Modèle par sous-catégorie : uv run train --config configs/subcategory.yaml
+# Une option tapée remplace la valeur du fichier, ex. --epochs 1.
+model: subcategory
+epochs: 3
+batch_size: 128
+lr: 0.01
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:         # réglages propres au modèle (arguments de SubcategoryModel)
+  dim: 32           # taille du vecteur de chaque sous-catégorie

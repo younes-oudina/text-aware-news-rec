@@ -9,6 +9,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
     "pandas>=3.1.2",
+    "pyyaml>=6.0.5",
     "torch>=2.16.0",
     "tqdm>=4.70.2",
 ]
@@ -33,6 +34,7 @@ dev = [
 ]
 
 # PyTorch CPU (pas de GPU NVIDIA sur cette machine) : wheels bien plus légers que la version CUDA.
+# Sur une machine avec un GPU NVIDIA : retirer la ligne torch = … ci-dessous, puis uv sync (voir le README).
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu" }]
 

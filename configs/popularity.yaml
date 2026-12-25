@@ -1,0 +1,6 @@
+# Popularité, référence sans apprentissage : uv run train --config configs/popularity.yaml
+# Score d'un article = son nombre de clics dans le train ; rien à entraîner, donc ni epochs ni lr.
+model: popularity
+max_history: 50     # les clics de l'historique comptent aussi dans la popularité
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda

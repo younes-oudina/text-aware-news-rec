@@ -10,6 +10,12 @@ En ligne de commande (entraînement, évaluation sur valid, enregistrement dans 
 
     uv run train --model subcategory --epochs 3 --lr 1e-2
 
+Ou avec les réglages d'un fichier de configs/ (une option tapée remplace celle du fichier) :
+
+    uv run train --config configs/subcategory.yaml --epochs 1
+
+Sur le GPU s'il y en a un (défaut : --device auto), ou en le forçant : --device cpu, --device cuda.
+
 Reprendre un entraînement interrompu (il repart au début de l'époque coupée) :
 
     uv run train --resume results/subcategory_20261225-143005
@@ -24,6 +30,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -31,12 +38,14 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+import yaml
 from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from newsrec.data.mind import DataConfig, MindData, build_news_index, load_mind
 from newsrec.data.sampling import TrainDataset
+from newsrec.device import get_device, model_device, to_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
@@ -47,7 +56,7 @@ RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 
 def softmax_loss(scores: torch.Tensor) -> torch.Tensor:
     """Entropie croisée avec le positif en colonne 0 (avec 1 seul négatif, c'est la perte BPR)."""
-    target = torch.zeros(len(scores), dtype=torch.long)   # le positif est toujours en colonne 0
+    target = torch.zeros(len(scores), dtype=torch.long, device=scores.device)   # le positif est en colonne 0
     return F.cross_entropy(scores, target)
 
 
@@ -55,9 +64,11 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim
                     bar: tqdm | None = None) -> float:
     """Une passe sur tout le train ; renvoie la perte moyenne des batchs."""
     model.train()
+    device = model_device(model)   # le batch doit être là où sont les poids (CPU ou GPU)
 
     losses = []
     for batch in loader:
+        batch = to_device(batch, device)
         scores = model(batch["history"], batch["history_mask"], batch["candidates"])   # (B, K+1)
         loss = softmax_loss(scores)
 
@@ -75,8 +86,8 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim
 
 def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         news_index: dict[str, int], epochs: int = 3, batch_size: int = 128, lr: float = 1e-3,
-        n_negatives: int = 4, history_length: int | None = None, seed: int = 0,
-        verbose: bool = True, checkpoint: str | Path | None = None) -> pd.DataFrame:
+        n_negatives: int = 4, history_length: int | None = None, weight_decay: float = 0.0,
+        seed: int = 0, verbose: bool = True, checkpoint: str | Path | None = None) -> pd.DataFrame:
     """Entraîne le modèle et revient à la meilleure époque sur valid (AUC) ; renvoie l'historique.
 
     checkpoint : fichier de reprise écrit après chaque époque ; s'il existe déjà, l'entraînement
@@ -86,7 +97,8 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
 
     dataset = TrainDataset(train, news_index, n_negatives, history_length)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr,
+                                 weight_decay=weight_decay)   # régularisation L2 : pénalise les grands poids
 
     rows = []
     best_auc = -1.0
@@ -95,7 +107,7 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
 
     # reprise : on recharge tout ce qu'il faut pour continuer à l'identique
     if checkpoint is not None and Path(checkpoint).exists():
-        state = torch.load(checkpoint)
+        state = torch.load(checkpoint, map_location=model_device(model))   # même s'il vient d'un autre device
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])   # Adam garde des moyennes des gradients
         rows = state["rows"]
@@ -149,13 +161,28 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
     return pd.DataFrame(rows).set_index("epoch")
 
 
-def build_model(name: str, data: MindData, news_index: dict[str, int]) -> nn.Module:
-    """Crée le modèle `name` ("popularity" ou "subcategory")."""
+def build_model(name: str, data: MindData, news_index: dict[str, int], **model_args) -> nn.Module:
+    """Crée le modèle `name` ("popularity" ou "subcategory") ; model_args : ses réglages, ex. dim=32."""
     if name == "popularity":
-        return PopularityModel(train_clicks(data.train), news_index)
+        return PopularityModel(train_clicks(data.train), news_index, **model_args)
     if name == "subcategory":
-        return SubcategoryModel(data.news, news_index)
+        return SubcategoryModel(data.news, news_index, **model_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
+
+
+def read_config(path: str | Path) -> tuple[list[str], dict]:
+    """Lit un fichier configs/<modèle>.yaml : renvoie les options de uv run train et les réglages du modèle."""
+    with open(path, encoding="utf-8") as f:
+        settings = yaml.safe_load(f) or {}                    # un fichier vide donne None
+
+    model_args = settings.pop("model_args", None) or {}       # réglages propres au modèle, ex. {"dim": 32}
+
+    # le reste s'écrit comme des options tapées : {"batch_size": 128}  ->  ["--batch-size", "128"]
+    options = []
+    for key, value in settings.items():
+        options += ["--" + key.replace("_", "-"), str(value)]
+
+    return options, model_args
 
 
 def save_run(run_dir: str | Path, config: dict, model: nn.Module,
@@ -187,8 +214,8 @@ def load_model(run_dir: str | Path, data: MindData, news_index: dict[str, int]) 
     with open(run_dir / "config.json", encoding="utf-8") as f:
         config = json.load(f)
 
-    model = build_model(config["model"], data, news_index)
-    model.load_state_dict(torch.load(run_dir / "model.pt"))
+    model = build_model(config["model"], data, news_index, **config.get("model_args", {}))
+    model.load_state_dict(torch.load(run_dir / "model.pt", map_location="cpu"))   # sur le CPU, même si entraîné sur GPU
     return model
 
 
@@ -199,10 +226,14 @@ def main():
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--n-negatives", type=int, default=4)
+    parser.add_argument("--weight-decay", type=float, default=0.0,
+                        help="régularisation L2 des poids (0 = aucune), ex. 1e-4")
     parser.add_argument("--max-history", type=int, default=50)
     parser.add_argument("--sample-frac", type=float, default=1.0,
                         help="fraction des impressions gardée, pour un essai rapide")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", default="auto",
+                        help="auto (le GPU s'il y en a un, sinon le CPU), cpu, cuda ou cuda:1…")
     parser.add_argument("--test", action="store_true",
                         help="évalue aussi sur le test (une seule fois, à la fin du projet)")
     parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR,
@@ -211,7 +242,18 @@ def main():
                         help="n'enregistre rien (et donc pas de reprise possible)")
     parser.add_argument("--resume", type=Path, metavar="RUN_DIR",
                         help="reprend un entraînement interrompu, avec les réglages de son config.json")
-    args = parser.parse_args()
+    parser.add_argument("--config", type=Path,
+                        help="fichier YAML de réglages, ex. configs/subcategory.yaml (une option tapée le remplace)")
+
+    # avec --config, c'est comme si les réglages du fichier étaient tapés en premier :
+    # une option tapée par l'utilisateur vient après, donc c'est elle qui compte
+    argv = sys.argv[1:]
+    model_args = {}
+    config_path = parser.parse_known_args(argv)[0].config
+    if config_path is not None:
+        options, model_args = read_config(config_path)
+        argv = options + argv
+    args = parser.parse_args(argv)
 
     # 0. le dossier du lancement et ses réglages
     if args.resume is not None:
@@ -222,7 +264,8 @@ def main():
     else:
         now = datetime.now()
         config = {k: v for k, v in vars(args).items()
-                  if k not in ("results_dir", "no_save", "resume")}
+                  if k not in ("results_dir", "no_save", "resume", "config")}
+        config["model_args"] = model_args          # {} sans --config : les valeurs par défaut du modèle
         config["date"] = now.isoformat(timespec="seconds")
         run_dir = None
         if not args.no_save:
@@ -240,9 +283,12 @@ def main():
     news_index = build_news_index(data.news)
     clicks = train_clicks(data.train)   # pour les groupes de popularité
 
-    # 2. le modèle
+    # 2. le modèle, sur le CPU ou le GPU
+    device = get_device(config.get("device", "auto"))
+    print(f"device : {device}")
     torch.manual_seed(config["seed"])
-    model = build_model(config["model"], data, news_index)
+    model = build_model(config["model"], data, news_index, **config.get("model_args", {}))
+    model = model.to(device)
 
     # 3. l'entraînement (la popularité n'a rien à entraîner)
     history = None
@@ -250,7 +296,8 @@ def main():
         try:
             history = fit(model, data.train, data.valid, news_index, epochs=config["epochs"],
                           batch_size=config["batch_size"], lr=config["lr"],
-                          n_negatives=config["n_negatives"], seed=config["seed"],
+                          n_negatives=config["n_negatives"],
+                          weight_decay=config.get("weight_decay", 0.0), seed=config["seed"],
                           checkpoint=checkpoint)
         except KeyboardInterrupt:                  # Ctrl+C : on dit comment reprendre
             if run_dir is not None:

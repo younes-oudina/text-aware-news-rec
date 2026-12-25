@@ -144,6 +144,8 @@ python-dateutil==4.0.0
     #   jupyter-client
     #   matplotlib
     #   pandas
+pyyaml==6.0.5
+    # via text-aware-news-rec
 pyzmq==27.3.0
     # via
     #   ipykernel

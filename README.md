@@ -1,101 +1,112 @@
 # text-aware-news-rec
 Text-aware news recommendation for articles with few or no clicks, on MIND-small.
 
-**Données** : MIND ([site officiel](https://msnews.github.io/)). Wu et al. (2020), [*MIND: A Large-scale Dataset for News Recommendation*](https://aclanthology.org/2020.acl-main.331/), ACL.
+**Data**: MIND ([official website](https://msnews.github.io/)). Wu et al. (2020), [*MIND: A Large-scale Dataset for News Recommendation*](https://aclanthology.org/2020.acl-main.331/), ACL.
 
 ## Structure
 
 ```
 text-aware-news-rec/
-├── configs/        # un YAML par modèle
-├── data/           # MIND-small,
-├── scripts/        # téléchargement des données, embeddings des titres
-├── src/newsrec/    # prétraitement, modèles, entraînement, évaluation, métriques
+├── configs/        # one YAML per model
+├── data/           # MIND-small
+├── scripts/        # data download, title embeddings
+├── src/newsrec/    # preprocessing, models, training, evaluation, metrics
 ├── tests/
-├── notebooks/      # EDA, analyse des résultats
-├── results/        # tableaux et figures
-└── report/         # rapport LaTeX
+├── notebooks/      # EDA, analysis of the results
+├── results/        # tables and figures
+└── report/         # LaTeX report
 ```
 
 ## Installation
 
-Prérequis : [uv](https://docs.astral.sh/uv/).
+Requirement: [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/younes-oudina/text-aware-news-rec.git && cd text-aware-news-rec
-uv sync                         # crée .venv et installe les dépendances
-bash scripts/download_data.sh   # télécharge MIND-small dans data/
-uv run prepare-data             # prétraitement : train / valid / test + résumé
+uv sync                         # creates .venv and installs the dependencies
+bash scripts/download_data.sh   # downloads MIND-small into data/
+uv run prepare-data             # preprocessing: train / valid / test + summary
 ```
 
-## Prétraitement
+## Preprocessing
 
-Le prétraitement se fait en mémoire, au chargement : les fichiers de `data/` ne sont jamais modifiés et aucun fichier intermédiaire n'est écrit. La commande ci-dessus lance ce prétraitement et affiche un résumé des trois ensembles ; les modèles appellent la même fonction (`load_mind`) au début de leur entraînement.
+Preprocessing happens in memory, at load time: the files in `data/` are never modified and no intermediate file is written. The command above runs this preprocessing and prints a summary of the three sets; the models call the same function (`load_mind`) at the start of their training.
 
-| Ensemble | Source | Période | Rôle |
+| Set | Source | Period | Role |
 |---|---|---|---|
-| train | `data/train/` | 9 – 13 nov. 2019 | entraînement |
-| valid | `data/train/` | 14 nov. 2019 | suivi pendant l'entraînement |
-| test | `data/dev/` | 15 nov. 2019 | évaluation finale, une seule fois |
+| train | `data/train/` | Nov 9 – 13, 2019 | training |
+| valid | `data/train/` | Nov 14, 2019 | monitoring during training |
+| test | `data/dev/` | Nov 15, 2019 | final evaluation, only once |
 
-Paramètres réglables (`DataConfig` dans `src/newsrec/data/mind.py`, ou options de la commande) :
+Settings (`DataConfig` in `src/newsrec/data/mind.py`, or command options):
 
-| Option | Défaut | Effet |
+| Option | Default | Effect |
 |---|---|---|
-| `--max-history` | `50` | clics les plus récents gardés dans l'historique (`none` = tout) |
-| `--valid-day` | `14` | jour de novembre pris dans `data/train/` pour la validation (`none` = pas de validation) |
-| `--drop-empty-history` | désactivé | retire du train les impressions sans historique |
-| `--sample-frac` | `1.0` | fraction des impressions gardée, pour des essais rapides |
-| `--seed` | `0` | graine du sous-échantillonnage |
+| `--max-history` | `50` | most recent clicks kept in the history (`none` = all) |
+| `--valid-day` | `14` | day of November taken from `data/train/` for validation (`none` = no validation) |
+| `--drop-empty-history` | off | removes impressions with an empty history from the train set |
+| `--sample-frac` | `1.0` | fraction of the impressions kept, for quick tests |
+| `--seed` | `0` | seed of the subsampling |
 
 ```bash
 uv run prepare-data --max-history 100 --sample-frac 0.1
 ```
 
-## Entraînement
+## Training
 
-`uv run train` charge les données, entraîne le modèle (`fit`, dans `src/newsrec/train.py`) en gardant la meilleure époque sur valid, puis affiche les métriques sur valid ([AUC, MRR, nDCG : explications](src/newsrec/metrics.md)), en tout et par groupe de popularité des articles. Une barre de progression par époque affiche la perte et l'AUC sur valid.
+`uv run train` loads the data, trains the model (`fit`, in `src/newsrec/train.py`) keeping the best epoch on valid, then prints the metrics on valid ([AUC, MRR, nDCG explained](src/newsrec/metrics.md), in French), overall and by popularity group of the articles. A progress bar for each epoch shows the loss and the valid AUC.
 
 ```bash
-uv run train --model subcategory --epochs 3 --lr 1e-2   # modèle par sous-catégorie
-uv run train --model popularity                         # baseline : rien à entraîner
-uv run train --sample-frac 0.1 --epochs 1               # essai rapide sur 10 % des données
-uv run train --help                                     # toutes les options
+uv run train --model subcategory --epochs 3 --lr 1e-2   # subcategory model
+uv run train --model popularity                         # baseline: nothing to train
+uv run train --sample-frac 0.1 --epochs 1               # quick test on 10% of the data
+uv run train --config configs/subcategory.yaml          # settings read from a file
+uv run train --device cpu                               # force the CPU (default: auto = GPU if there is one)
+uv run train --help                                     # all options
 ```
 
-`--test` évalue aussi sur le test : à ne faire qu'une fois, à la fin, avec les réglages choisis sur valid.
+**GPU**: `uv sync` installs the CPU version of PyTorch (`[tool.uv.sources]` in `pyproject.toml`). On a machine with an NVIDIA GPU, remove the `torch = …` line of `[tool.uv.sources]`, then run `uv sync` again: PyPI's PyTorch for Linux includes CUDA, and `--device auto` then uses the GPU.
 
-Chaque lancement est enregistré dans son propre dossier (`--no-save` pour ne rien enregistrer) :
+**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
+
+`--test` also evaluates on the test set: do it only once, at the end, with the settings chosen on valid.
+
+Each run is saved in its own folder (`--no-save` to save nothing):
 
 ```
 results/subcategory_20261225-145519/
-├── config.json    # les réglages du lancement
-├── history.csv    # une ligne par époque : perte + métriques sur valid
-├── valid.csv      # métriques sur valid, en tout et par groupe de popularité (test.csv avec --test)
-└── model.pt       # poids de la meilleure époque (ignoré par git)
+├── config.json    # the settings of the run
+├── history.csv    # one row per epoch: loss + metrics on valid
+├── valid.csv      # metrics on valid, overall and by popularity group (test.csv with --test)
+└── model.pt       # weights of the best epoch (ignored by git)
 ```
 
-Si l'entraînement est coupé (Ctrl+C, coupure, mise en veille), il reprend au début de l'époque interrompue, avec les réglages enregistrés dans `config.json` : un point de reprise (`checkpoint.pt`) est écrit après chaque époque, puis supprimé à la fin.
+If training is interrupted (Ctrl+C, crash, sleep mode), it resumes at the start of the interrupted epoch, with the settings saved in `config.json`: a checkpoint (`checkpoint.pt`) is written after each epoch, then deleted at the end.
 
 ```bash
 uv run train --resume results/subcategory_20261225-145519
 ```
 
-Pour recharger un modèle entraîné :
+To reload a trained model:
 
 ```python
 from newsrec.train import load_model
 model = load_model("results/subcategory_20261225-145519", data, news_index)
 ```
 
-**Notebook** : `notebooks/03_training.ipynb` fait la même boucle pas à pas et compare les modèles sur valid (sans rien enregistrer).
+**Notebook**: `notebooks/03_training.ipynb` runs the same loop step by step and compares the models on valid (without saving anything).
 
-**Modèles** : le code est dans `src/newsrec/models/` (un fichier par modèle) ; les modèles entraînés sont dans `results/<modèle>_<date>/model.pt`. Pour en ajouter un : l'écrire dans `src/newsrec/models/<nom>.py`, l'exporter dans `models/__init__.py`, puis l'ajouter à `MODELS` et `build_model` dans `train.py` (et au dictionnaire `models` du notebook 03).
+**Models**: the code is in `src/newsrec/models/` (one file per model); trained models are in `results/<model>_<date>/model.pt`. To add one: write it in `src/newsrec/models/<name>.py`, export it in `models/__init__.py`, add it to `MODELS` and `build_model` in `train.py`, and write its settings in `configs/<name>.yaml`. It then shows up in notebook 03 and is checked by the tests common to all models (`tests/test_train.py`).
 
-## Utilisation
+## Usage
 
 ```bash
-uv run python <script>.py    # exécuter dans l'environnement
-uv run pytest                # lancer les tests
-uv add <paquet>              # ajouter une dépendance
+uv run python <script>.py    # run inside the environment
+uv run pytest                # run the tests
+uv add <package>             # add a dependency
 ```
+
+## Contributors
+
+- Younes Oudina, M2 Data Science, École Polytechnique (IP Paris)
+- Obeye ESSAADANI, M2 Data Science, École Polytechnique (IP Paris)

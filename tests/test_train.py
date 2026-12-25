@@ -7,6 +7,7 @@ modèle minuscule qui apprend un score par article.
 import json
 import math
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -19,13 +20,15 @@ from torch.utils.data import DataLoader
 import newsrec.train
 from newsrec.data.mind import MindData
 from newsrec.data.sampling import TrainDataset
+from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
-from newsrec.train import (build_model, fit, load_model, main, save_run, softmax_loss,
-                           train_one_epoch)
+from newsrec.train import (MODELS, build_model, fit, load_model, main, read_config, save_run,
+                           softmax_loss, train_one_epoch)
 
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
+CONFIGS_DIR = Path(__file__).resolve().parents[1] / "configs"
 
 
 def make_behaviors(n, seed=0):
@@ -189,6 +192,13 @@ def test_build_model():
     assert isinstance(build_model("subcategory", data, NEWS_INDEX), SubcategoryModel)
     with pytest.raises(ValueError):
         build_model("bert", data, NEWS_INDEX)
+
+
+def test_build_model_avec_les_reglages_du_modele():
+    model = build_model("subcategory", make_data(), NEWS_INDEX, dim=4)
+    assert model.subcat.weight.shape == (3 + 1, 4)     # 3 sous-catégories + le padding, dim = 4
+    with pytest.raises(TypeError):
+        build_model("popularity", make_data(), NEWS_INDEX, dim=4)   # la popularité n'a pas de dim
 
 
 # --- save_run et load_model ---------------------------------------------------------------
@@ -383,3 +393,224 @@ def test_main_interrompu_puis_resume(monkeypatch, tmp_path, capsys):
     for name in ["history.csv", "valid.csv"]:
         pd.testing.assert_frame_equal(pd.read_csv(run_dir / name, index_col=0),
                                       pd.read_csv(reference_dir / name, index_col=0))
+
+
+# --- fichiers de réglages : --config configs/<modèle>.yaml ---------------------------------
+
+def write_config(path, text):
+    """Écrit un petit fichier YAML de réglages et renvoie son chemin."""
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def read_run_config(run_dir):
+    return json.loads((run_dir / "config.json").read_text())
+
+
+def test_read_config(tmp_path):
+    path = write_config(tmp_path / "c.yaml",
+                        "model: subcategory\nbatch_size: 8\nlr: 1e-2\nmodel_args:\n  dim: 4\n")
+    options, model_args = read_config(path)
+    assert options == ["--model", "subcategory", "--batch-size", "8", "--lr", "1e-2"]
+    assert model_args == {"dim": 4}
+
+
+def test_read_config_fichier_vide(tmp_path):
+    assert read_config(write_config(tmp_path / "c.yaml", "")) == ([], {})
+
+
+def test_main_avec_config(monkeypatch, tmp_path):
+    path = write_config(tmp_path / "c.yaml", "epochs: 2\nlr: 0.1\nbatch_size: 8\n"
+                                             "model_args:\n  dim: 4\n")
+    run_dir = run_main(monkeypatch, tmp_path / "runs", "--config", str(path))[0]
+
+    config = read_run_config(run_dir)
+    assert config["epochs"] == 2 and config["lr"] == 0.1 and config["batch_size"] == 8
+    assert config["model_args"] == {"dim": 4}
+    assert len(pd.read_csv(run_dir / "history.csv")) == 2              # 2 époques, comme le fichier
+    assert load_model(run_dir, make_data(), NEWS_INDEX).subcat.weight.shape[1] == 4
+
+
+def test_main_une_option_tapee_remplace_le_fichier(monkeypatch, tmp_path):
+    path = write_config(tmp_path / "c.yaml", "epochs: 3\nlr: 0.1\nbatch_size: 8\n")
+
+    # l'option tapée gagne, qu'elle soit écrite avant ou après --config
+    after = run_main(monkeypatch, tmp_path / "apres", "--config", str(path), "--epochs", "1")[0]
+    before = run_main(monkeypatch, tmp_path / "avant", "--epochs", "1", "--config", str(path))[0]
+
+    for run_dir in [after, before]:
+        config = read_run_config(run_dir)
+        assert config["epochs"] == 1       # tapé
+        assert config["lr"] == 0.1         # pris dans le fichier
+
+
+def test_main_sans_config_garde_les_valeurs_par_defaut(monkeypatch, tmp_path):
+    run_dir = run_main(monkeypatch, tmp_path, "--epochs", "1")[0]
+    config = read_run_config(run_dir)
+    assert config["lr"] == 1e-3 and config["batch_size"] == 128 and config["n_negatives"] == 4
+    assert config["model_args"] == {}
+    assert "config" not in config
+
+
+def test_main_config_avec_un_reglage_inconnu(monkeypatch, tmp_path, capsys):
+    path = write_config(tmp_path / "c.yaml", "epochs: 1\ndimm: 4\n")   # faute de frappe
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path / "runs", "--config", str(path))
+    assert "--dimm" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()                            # rien n'a été lancé
+
+
+def test_main_resume_garde_les_reglages_du_modele(monkeypatch, tmp_path):
+    path = write_config(tmp_path / "c.yaml", "epochs: 2\nlr: 0.1\nbatch_size: 8\n"
+                                             "model_args:\n  dim: 4\n")
+    cut_at_evaluation(monkeypatch, 2)                                   # coupé pendant l'époque 2
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path / "runs", "--config", str(path))
+    run_dir = sorted((tmp_path / "runs").iterdir())[0]
+
+    # sans --config : dim = 4 doit venir du config.json, sinon le point de reprise ne se recharge pas
+    monkeypatch.undo()
+    run_main(monkeypatch, tmp_path / "runs", "--resume", str(run_dir))
+    assert len(pd.read_csv(run_dir / "history.csv")) == 2
+    assert load_model(run_dir, make_data(), NEWS_INDEX).subcat.weight.shape[1] == 4
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_les_fichiers_de_configs_sont_valides(monkeypatch, tmp_path, name):
+    path = CONFIGS_DIR / f"{name}.yaml"
+    if not path.exists():
+        pytest.skip(f"pas de configs/{name}.yaml")
+    run_dir = run_main(monkeypatch, tmp_path, "--config", str(path), "--epochs", "1")[0]
+    assert read_run_config(run_dir)["model"] == name
+
+
+# --- régularisation : --weight-decay -------------------------------------------------------
+
+def test_fit_weight_decay_garde_des_poids_plus_petits():
+    data = make_data()
+    sizes = {}
+    for weight_decay in [0.0, 1.0]:
+        model = BiasModel()
+        fit(model, data.train, data.valid, NEWS_INDEX, epochs=3, batch_size=8, lr=0.1,
+            weight_decay=weight_decay, verbose=False)
+        sizes[weight_decay] = model.bias.weight.norm().item()
+    assert sizes[1.0] < sizes[0.0]
+
+
+def test_main_weight_decay(monkeypatch, tmp_path):
+    options = ["--epochs", "2", "--lr", "0.1", "--batch-size", "8"]
+    without = run_main(monkeypatch, tmp_path / "sans", *options)[0]
+    typed = run_main(monkeypatch, tmp_path / "tape", *options, "--weight-decay", "1.0")[0]
+    path = write_config(tmp_path / "c.yaml", "weight_decay: 1e-4\n")   # 1e-4 : lu comme du texte par YAML
+    from_file = run_main(monkeypatch, tmp_path / "fichier", *options, "--config", str(path))[0]
+
+    assert read_run_config(without)["weight_decay"] == 0.0             # par défaut : aucune
+    assert read_run_config(typed)["weight_decay"] == 1.0
+    assert read_run_config(from_file)["weight_decay"] == 1e-4
+
+    def size(run_dir):
+        return load_model(run_dir, make_data(), NEWS_INDEX).subcat.weight.norm()
+    assert size(typed) < size(without)                                 # fit a bien reçu la valeur
+
+
+# --- device (CPU ou GPU) ------------------------------------------------------------------
+# Pas de GPU ici : le device "meta" de PyTorch joue le rôle d'un autre device que le CPU.
+
+def test_softmax_loss_sur_le_device_des_scores():
+    loss = softmax_loss(torch.zeros(2, 3, device="meta"))   # erreur si la cible restait sur le CPU
+    assert loss.device.type == "meta"
+
+
+class DeviceSpy(nn.Module):
+    """Note le device de ses entrées ; ses scores restent calculés sur le CPU."""
+
+    def __init__(self):
+        super().__init__()
+        self.bias = nn.Parameter(torch.zeros(1))
+        self.devices = set()
+
+    def forward(self, history, history_mask, candidates):
+        self.devices |= {history.device.type, history_mask.device.type, candidates.device.type}
+        return torch.zeros(candidates.shape) + self.bias     # (B, C)
+
+
+def test_train_one_epoch_envoie_le_batch_sur_le_device_du_modele(monkeypatch):
+    monkeypatch.setattr("newsrec.train.model_device", lambda model: torch.device("meta"))
+    model = DeviceSpy()
+    loader = DataLoader(TrainDataset(make_behaviors(4), NEWS_INDEX), batch_size=2)
+    train_one_epoch(model, loader, torch.optim.Adam(model.parameters()))
+    assert model.devices == {"meta"}
+
+
+def test_main_device_par_defaut_auto(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)   # comme une machine sans GPU
+    run_dir = run_main(monkeypatch, tmp_path / "auto", "--epochs", "1")[0]
+    assert read_run_config(run_dir)["device"] == "auto"
+    assert "device : cpu" in capsys.readouterr().out
+
+    run_dir = run_main(monkeypatch, tmp_path / "cpu", "--epochs", "1", "--device", "cpu")[0]
+    assert read_run_config(run_dir)["device"] == "cpu"
+
+
+def test_main_met_le_modele_sur_le_device_demande(monkeypatch, tmp_path):
+    asked = []
+    seen = []
+
+    def fake_get_device(name):
+        asked.append(name)
+        return torch.device("meta")
+
+    def fake_fit(model, *args, **kwargs):
+        seen.append(model_device(model).type)
+        raise KeyboardInterrupt              # on s'arrête là : rien ne peut vraiment tourner sur meta
+
+    monkeypatch.setattr("newsrec.train.get_device", fake_get_device)
+    monkeypatch.setattr("newsrec.train.fit", fake_fit)
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path, "--epochs", "1", "--device", "cuda:1")
+    assert asked == ["cuda:1"]
+    assert seen == ["meta"]                  # le modèle est sur le device avant l'entraînement
+
+
+# --- tous les modèles de MODELS : ce que chacun doit respecter ------------------------------
+# Un modèle ajouté à MODELS (et à build_model) passe automatiquement ces tests.
+
+def contract_batch():
+    """2 impressions : un historique avec du padding et un historique vide ; 3 candidats, dont un 0."""
+    history = torch.tensor([[2, 3, 0], [0, 0, 0]])
+    candidates = torch.tensor([[1, 4, 5], [6, 2, 0]])
+    return history, history != 0, candidates
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_modele_un_score_fini_par_candidat(name):
+    model = build_model(name, make_data(), NEWS_INDEX).eval()
+    with torch.no_grad():
+        scores = model(*contract_batch())
+    assert scores.shape == (2, 3)
+    assert torch.isfinite(scores).all()
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_modele_memes_scores_en_mode_evaluation(name):
+    model = build_model(name, make_data(), NEWS_INDEX).eval()
+    with torch.no_grad():
+        assert torch.equal(model(*contract_batch()), model(*contract_batch()))
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_modele_entraine_evalue_puis_recharge(name, tmp_path):
+    data = make_data()
+    torch.manual_seed(0)
+    model = build_model(name, data, NEWS_INDEX)
+    if len(list(model.parameters())) > 0:                     # une référence n'a rien à entraîner
+        history = fit(model, data.train, data.valid, NEWS_INDEX, epochs=1, batch_size=8, lr=0.1,
+                      verbose=False)
+        assert np.isfinite(history["loss"]).all()
+
+    valid = evaluate_model(model, data.valid, NEWS_INDEX, desc=None)
+    assert 0 <= valid.loc["tous", "AUC"] <= 1
+
+    save_run(tmp_path / "run", {"model": name}, model)
+    loaded = load_model(tmp_path / "run", data, NEWS_INDEX)
+    pd.testing.assert_frame_equal(evaluate_model(loaded, data.valid, NEWS_INDEX, desc=None), valid)

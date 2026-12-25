@@ -18,6 +18,7 @@ from tqdm import tqdm
 
 from newsrec.data.mind import to_long
 from newsrec.data.sampling import pad
+from newsrec.device import model_device, to_device
 from newsrec.metrics import evaluate, evaluate_by_group
 
 # Groupes de popularité (clics dans le train), comme dans le notebook 01
@@ -83,11 +84,13 @@ def score_impressions(model: nn.Module, behaviors: pd.DataFrame, news_index: dic
 
     was_training = model.training
     model.eval()
+    device = model_device(model)   # le batch va là où sont les poids (CPU ou GPU)
 
     scores = []
     with torch.no_grad():
         for batch in loader:
-            s = model(batch["history"], batch["history_mask"], batch["candidates"])   # (B, C)
+            inputs = to_device(batch, device)
+            s = model(inputs["history"], inputs["history_mask"], inputs["candidates"]).cpu()   # (B, C)
             scores.append(s[batch["candidates_mask"]])   # on retire le padding, ligne par ligne
             if bar is not None:
                 bar.update(len(s))                         # barre de progression : B impressions de plus
