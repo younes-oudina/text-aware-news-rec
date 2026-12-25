@@ -198,3 +198,14 @@ def test_evaluate_model_meme_resultat_que_evaluate_by_group():
     expected = evaluate_by_group(long, "groupe")
     result = evaluate_model(FakeModel(), behaviors, NEWS_INDEX, clicks=clicks)
     assert result.loc["1–5"].tolist() == pytest.approx(expected.loc["1–5"].tolist())
+
+
+def test_evaluate_model_barre_de_progression(capsys):
+    evaluate_model(FakeModel(), make_behaviors(), NEWS_INDEX, desc="valid")
+    bar = capsys.readouterr().err                  # tqdm écrit sur la sortie d'erreur
+    assert "valid" in bar and "3/3" in bar and "AUC=0.3333" in bar
+
+
+def test_evaluate_model_sans_barre(capsys):
+    evaluate_model(FakeModel(), make_behaviors(), NEWS_INDEX, desc=None)
+    assert capsys.readouterr().err == ""

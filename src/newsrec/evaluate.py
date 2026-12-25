@@ -14,6 +14,7 @@ import pandas as pd
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
 
 from newsrec.data.mind import to_long
 from newsrec.data.sampling import pad
@@ -74,7 +75,8 @@ def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
 
 
 def score_impressions(model: nn.Module, behaviors: pd.DataFrame, news_index: dict[str, int],
-                      batch_size: int = 64, history_length: int | None = None) -> pd.DataFrame:
+                      batch_size: int = 64, history_length: int | None = None,
+                      bar: tqdm | None = None) -> pd.DataFrame:
     """to_long(behaviors) avec une colonne "score" : la note du modèle pour chaque candidat."""
     dataset = EvalDataset(behaviors, news_index, history_length)
     loader = DataLoader(dataset, batch_size=batch_size, collate_fn=collate)   # sans shuffle : même ordre
@@ -87,6 +89,8 @@ def score_impressions(model: nn.Module, behaviors: pd.DataFrame, news_index: dic
         for batch in loader:
             s = model(batch["history"], batch["history_mask"], batch["candidates"])   # (B, C)
             scores.append(s[batch["candidates_mask"]])   # on retire le padding, ligne par ligne
+            if bar is not None:
+                bar.update(len(s))                         # barre de progression : B impressions de plus
 
     model.train(was_training)   # on remet le modèle dans son mode d'origine
 
@@ -118,9 +122,16 @@ def click_groups(news_ids: pd.Series, clicks: pd.Series) -> pd.Series:
 
 def evaluate_model(model: nn.Module, behaviors: pd.DataFrame, news_index: dict[str, int],
                    clicks: pd.Series | None = None, batch_size: int = 64,
-                   history_length: int | None = None, seed: int = 0) -> pd.DataFrame:
-    """Métriques sur toutes les impressions (ligne "tous"), puis par groupe si clicks est donné."""
-    long = score_impressions(model, behaviors, news_index, batch_size, history_length)
+                   history_length: int | None = None, seed: int = 0,
+                   desc: str | None = "evaluate", leave: bool = True) -> pd.DataFrame:
+    """Métriques sur toutes les impressions (ligne "tous"), puis par groupe si clicks est donné.
+
+    desc : texte de la barre de progression (None = pas de barre) ; leave=False l'efface à la fin.
+    """
+    bar = tqdm(total=len(behaviors), desc=desc, unit="impression", leave=leave, position=0,
+               mininterval=0.5, disable=desc is None)
+    long = score_impressions(model, behaviors, news_index, batch_size, history_length, bar)
+    bar.set_postfix_str("computing metrics")
 
     result = evaluate(long, seed=seed).to_frame("tous").T   # une seule ligne : "tous"
 
@@ -130,4 +141,7 @@ def evaluate_model(model: nn.Module, behaviors: pd.DataFrame, news_index: dict[s
         result = pd.concat([result, by_group])
 
     result["impressions"] = result["impressions"].astype(int)
+
+    bar.set_postfix_str(f"AUC={result.loc['tous', 'AUC']:.4f}")
+    bar.close()
     return result

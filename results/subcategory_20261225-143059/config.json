@@ -1,0 +1,12 @@
+{
+  "model": "subcategory",
+  "epochs": 2,
+  "batch_size": 128,
+  "lr": 0.01,
+  "n_negatives": 4,
+  "max_history": 50,
+  "sample_frac": 1.0,
+  "seed": 0,
+  "test": false,
+  "date": "2026-12-25T14:30:59"
+}

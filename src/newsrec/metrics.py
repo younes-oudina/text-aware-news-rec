@@ -1,4 +1,4 @@
-"""Métriques d'évaluation de MIND : AUC, MRR, nDCG@5, nDCG@10.
+"""Métriques d'évaluation de MIND : AUC, MRR, nDCG@5, nDCG@10 (explications : metrics.md).
 
 Les tests de tests/test_metrics.py décrivent le comportement attendu :
 

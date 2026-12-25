@@ -10,10 +10,12 @@ dependencies = [
     "numpy>=2.5.5",
     "pandas>=3.1.2",
     "torch>=2.16.0",
+    "tqdm>=4.70.2",
 ]
 
 [project.scripts]
 prepare-data = "newsrec.data.mind:main"   # uv run prepare-data : prétraitement + résumé
+train = "newsrec.train:main"              # uv run train : entraînement + évaluation
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]
