@@ -54,5 +54,6 @@ uv run prepare-data --max-history 100 --sample-frac 0.1
 
 ```bash
 uv run python <script>.py    # exécuter dans l'environnement
+uv run pytest                # lancer les tests
 uv add <paquet>              # ajouter une dépendance
 ```

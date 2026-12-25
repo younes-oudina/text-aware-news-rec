@@ -27,6 +27,7 @@ dev = [
     "ipykernel>=7.4.0",
     "nbconvert>=7.18.0",
     "nbformat>=5.11.1",
+    "pytest>=9.2.0",
 ]
 
 # PyTorch CPU (pas de GPU NVIDIA sur cette machine) : wheels bien plus légers que la version CUDA.
