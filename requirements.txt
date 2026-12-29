@@ -27,7 +27,9 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   tqdm
     #   typer
 comm==0.2.3
-    # via ipykernel
+    # via
+    #   ipykernel
+    #   ipywidgets
 contourpy==1.4.0
     # via matplotlib
 cycler==0.12.1
@@ -73,9 +75,12 @@ iniconfig==2.3.1
     # via pytest
 ipykernel==7.4.0
 ipython==9.19.1
-    # via ipykernel
+    # via
+    #   ipykernel
+    #   ipywidgets
 ipython-pygments-lexers==1.2.0
     # via ipython
+ipywidgets==8.1.9
 jedi==0.20.2
     # via ipython
 jinja2==3.1.6
@@ -99,6 +104,8 @@ jupyter-core==5.9.1
     #   nbformat
 jupyterlab-pygments==0.3.0
     # via nbconvert
+jupyterlab-widgets==3.0.17
+    # via ipywidgets
 kernels==0.19.3
     # via transformers
 kiwisolver==1.5.1
@@ -246,6 +253,7 @@ traitlets==5.16.1
     # via
     #   ipykernel
     #   ipython
+    #   ipywidgets
     #   jupyter-client
     #   jupyter-core
     #   matplotlib-inline
@@ -282,3 +290,5 @@ tzdata==2026.6
     #   python-dateutil
 wcwidth==0.9.6
     # via prompt-toolkit
+widgetsnbextension==4.0.16
+    # via ipywidgets

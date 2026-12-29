@@ -42,7 +42,7 @@ import torch.nn.functional as F
 import yaml
 from torch import nn
 from torch.utils.data import DataLoader
-from tqdm import tqdm
+from tqdm.auto import tqdm   # texte dans le terminal, barre graphique dans un notebook (Colab, Jupyter)
 
 from newsrec.data.mind import DataConfig, MindData, build_news_index, load_mind
 from newsrec.data.sampling import TrainDataset
