@@ -24,6 +24,7 @@ from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
+from newsrec.models.fastformer import MultiViewEncoder
 from newsrec.train import (CONFIGS_DIR, MODELS, build_model, fit, load_model, main, read_config,
                            save_run, softmax_loss, train_one_epoch)
 
@@ -49,9 +50,12 @@ def make_behaviors(n, seed=0):
 
 def make_data():
     """Un petit MindData : 6 articles de 3 sous-catégories, train / valid / test fabriqués."""
-    news = pd.DataFrame({"subcategory": ["golf", "nba", "golf", "movies", "nba", "golf"],
+    news = pd.DataFrame({"category": ["sports", "sports", "sports", "entertainment", "sports", "sports"],
+                         "subcategory": ["golf", "nba", "golf", "movies", "nba", "golf"],
                          "title": ["Dogs love parks", "Cats sleep all day", "Stocks fall again",
-                                   "Dogs love parks", "New phone released", "Rain expected tomorrow"]},
+                                   "Dogs love parks", "New phone released", "Rain expected tomorrow"],
+                         "abstract": ["Dogs run in the park", "", "Markets drop again",
+                                      "A city park opens", "", "Clouds and wind"]},
                         index=pd.Index(list(NEWS_INDEX), name="news_id"))
     return MindData(news, make_behaviors(20), make_behaviors(10, seed=1),
                     make_behaviors(10, seed=2))
@@ -167,6 +171,91 @@ def test_fit_revient_a_la_meilleure_epoque(monkeypatch):
     assert history["AUC"].tolist() == [0.6, 0.8, 0.7]
     assert torch.equal(model.bias.weight, weights[1])        # les poids de l'époque 2
     assert not torch.equal(model.bias.weight, weights[2])    # et pas ceux de la dernière
+
+
+def scripted_auc(monkeypatch, aucs):
+    """Remplace evaluate_model dans fit : l'AUC de chaque époque vient de aucs (None : coupure)."""
+    aucs = iter(aucs)
+
+    def fake_evaluate_model(model, behaviors, news_index, **kwargs):
+        auc = next(aucs)
+        if auc is None:
+            raise KeyboardInterrupt                          # coupure pendant cette évaluation
+        return pd.DataFrame({m: [auc] for m in METRICS + ["impressions"]}, index=["tous"])
+
+    monkeypatch.setattr("newsrec.train.evaluate_model", fake_evaluate_model)
+
+
+def fit_with_patience(**kwargs):
+    return fit(BiasModel(), make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX,
+               epochs=6, batch_size=8, lr=0.1, patience=2, verbose=False, **kwargs)
+
+
+def test_fit_arret_anticipe_apres_patience_epoques_sans_progres(monkeypatch):
+    # époque 2 : la meilleure (0,7) ; époques 3 et 4 : moins bien -> arrêt, l'époque 5 n'a pas lieu
+    scripted_auc(monkeypatch, [0.6, 0.7, 0.65, 0.68, 0.9, 0.95])
+    history = fit_with_patience()
+    assert history["AUC"].tolist() == [0.6, 0.7, 0.65, 0.68]
+
+
+def test_fit_arret_anticipe_une_egalite_compte_comme_un_progres(monkeypatch):
+    # époque 3 : égalité avec la meilleure, le compteur repart de 0 ; arrêt après les époques 4 et 5
+    scripted_auc(monkeypatch, [0.7, 0.6, 0.7, 0.6, 0.6, 0.9])
+    history = fit_with_patience()
+    assert history["AUC"].tolist() == [0.7, 0.6, 0.7, 0.6, 0.6]
+
+
+def test_fit_sans_patience_toutes_les_epoques(monkeypatch):
+    scripted_auc(monkeypatch, [0.7, 0.6, 0.5, 0.4])
+    history = fit(BiasModel(), make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX,
+                  epochs=4, batch_size=8, lr=0.1, verbose=False)
+    assert len(history) == 4
+
+
+def test_fit_arret_anticipe_revient_a_la_meilleure_epoque(monkeypatch):
+    weights = []
+    aucs = iter([0.6, 0.7, 0.65, 0.68])
+
+    def fake_evaluate_model(model, behaviors, news_index, **kwargs):
+        weights.append(model.bias.weight.detach().clone())
+        auc = next(aucs)
+        return pd.DataFrame({m: [auc] for m in METRICS + ["impressions"]}, index=["tous"])
+
+    monkeypatch.setattr("newsrec.train.evaluate_model", fake_evaluate_model)
+    model = BiasModel()
+    fit(model, make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX, epochs=6, batch_size=8,
+        lr=0.1, patience=2, verbose=False)
+    assert torch.equal(model.bias.weight, weights[1])        # les poids de l'époque 2
+
+
+def test_fit_arret_anticipe_affiche_un_message(monkeypatch, capsys):
+    scripted_auc(monkeypatch, [0.6, 0.7, 0.65, 0.68])
+    fit(BiasModel(), make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX, epochs=6,
+        batch_size=8, lr=0.1, patience=2)
+    assert "early stopping after epoch 4" in capsys.readouterr().out
+
+
+def test_fit_arret_anticipe_reprise_comme_sans_coupure(monkeypatch, tmp_path):
+    scripted_auc(monkeypatch, [0.6, 0.7, 0.65, 0.68])
+    model = BiasModel()
+    full = fit(model, make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX, epochs=6,
+               batch_size=8, lr=0.1, patience=2, verbose=False)
+
+    # coupure pendant l'évaluation de l'époque 3, puis reprise depuis le point de l'époque 2
+    checkpoint = tmp_path / "checkpoint.pt"
+    scripted_auc(monkeypatch, [0.6, 0.7, None, 0.65, 0.68])
+    with pytest.raises(KeyboardInterrupt):
+        fit_with_patience(checkpoint=checkpoint)
+    resumed_model = BiasModel()
+    resumed = fit(resumed_model, make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX,
+                  epochs=6, batch_size=8, lr=0.1, patience=2, verbose=False, checkpoint=checkpoint)
+    pd.testing.assert_frame_equal(resumed, full)
+    assert torch.equal(resumed_model.bias.weight, model.bias.weight)
+
+    # reprise d'un entraînement déjà arrêté : plus aucune époque (aucune évaluation possible ici)
+    scripted_auc(monkeypatch, [])
+    again = fit_with_patience(checkpoint=checkpoint)
+    pd.testing.assert_frame_equal(again, full)
 
 
 def test_fit_affiche_une_barre_par_epoque(capsys):
@@ -325,7 +414,8 @@ def test_fit_ecrit_un_point_de_reprise_apres_chaque_epoque(tmp_path):
     state = torch.load(checkpoint)
     assert state["epoch"] == 2
     assert len(state["rows"]) == 2
-    assert set(state) == {"epoch", "model", "optimizer", "rows", "best_auc", "best_state", "rng"}
+    assert set(state) == {"epoch", "model", "optimizer", "rows", "best_auc", "best_state", "bad_epochs",
+                          "rng"}
 
 
 def test_fit_reprend_apres_une_coupure_comme_sans_coupure(monkeypatch, tmp_path):
@@ -513,6 +603,13 @@ def test_fit_weight_decay_garde_des_poids_plus_petits():
     assert sizes[1.0] < sizes[0.0]
 
 
+def test_main_patience(monkeypatch, tmp_path):
+    run_dir = run_main(monkeypatch, tmp_path, "--epochs", "1", "--batch-size", "8", "--patience", "2")[0]
+    assert read_run_config(run_dir)["patience"] == 2
+    run_dir = run_main(monkeypatch, tmp_path / "sans", "--epochs", "1", "--batch-size", "8")[0]
+    assert read_run_config(run_dir)["patience"] is None          # sans l'option : pas d'arrêt anticipé
+
+
 def test_main_weight_decay(monkeypatch, tmp_path):
     options = ["--epochs", "2", "--lr", "0.1", "--batch-size", "8"]
     without = run_main(monkeypatch, tmp_path / "sans", *options)[0]
@@ -630,3 +727,10 @@ def test_modele_entraine_evalue_puis_recharge(name, tmp_path):
     save_run(tmp_path / "run", {"model": name}, model)
     loaded = load_model(tmp_path / "run", data, NEWS_INDEX)
     pd.testing.assert_frame_equal(evaluate_model(loaded, data.valid, NEWS_INDEX, desc=None), valid)
+
+
+def test_build_model_fastformer_multi_view_active_les_vues():
+    multi_view = build_model("fastformer_multi_view", make_data(), NEWS_INDEX)
+    single = build_model("fastformer", make_data(), NEWS_INDEX)
+    assert isinstance(multi_view.news_encoder, MultiViewEncoder)
+    assert not isinstance(single.news_encoder, MultiViewEncoder)

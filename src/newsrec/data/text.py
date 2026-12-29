@@ -1,9 +1,11 @@
-"""Préparation des titres pour un modèle de texte : mots, vocabulaire, vecteurs GloVe, tokens BERT.
+"""Préparation des articles pour un modèle de texte : mots, vocabulaire, vecteurs GloVe, tokens BERT, catégories.
 
     uv run pytest tests/test_text.py
 
     vocab = build_vocab(data.news["title"])                        # mot -> numéro, à partir de 1
     words = encode_titles(data.news, news_index, vocab, 20)       # (n_articles + 1, 20)
+    abstracts = encode_titles(data.news, news_index, vocab, 50, column="abstract")
+    categories, category_index = encode_categories(data.news, news_index)   # (n_articles + 1,)
     vectors = load_glove("data/glove/glove.6B.300d.txt", vocab)    # (len(vocab) + 1, 300)
 
     tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
@@ -52,10 +54,11 @@ def build_vocab(titles: Iterable[str], min_count: int = 1) -> dict[str, int]:
 
 
 def encode_titles(news: pd.DataFrame, news_index: dict[str, int], vocab: dict[str, int],
-                  title_length: int = 20) -> torch.Tensor:
-    """Les numéros des mots de chaque titre : un tenseur (len(news_index) + 1, title_length).
+                  title_length: int = 20, column: str = "title") -> torch.Tensor:
+    """Les numéros des mots de chaque titre (ou d'une autre colonne de texte, ex. column="abstract") :
+    un tenseur (len(news_index) + 1, title_length).
 
-    - la ligne news_index[news_id] contient le titre de l'article news_id ;
+    - la ligne news_index[news_id] contient le texte de l'article news_id (vide : que des 0) ;
     - les mots absents du vocabulaire sont sautés ;
     - un titre trop long est coupé à title_length mots, un titre trop court complété par des 0 ;
     - la ligne 0 (l'article de padding) ne contient que des 0.
@@ -64,7 +67,7 @@ def encode_titles(news: pd.DataFrame, news_index: dict[str, int], vocab: dict[st
     """
     words = torch.zeros(len(news_index) + 1, title_length, dtype=torch.long)
 
-    for news_id, title in news["title"].items():
+    for news_id, title in news[column].items():
         numbers = [vocab[word] for word in tokenize(title) if word in vocab]   # mots inconnus sautés
         numbers = numbers[:title_length]                                        # puis coupé
         row = news_index[news_id]
@@ -97,20 +100,42 @@ def load_glove(path: str | Path, vocab: dict[str, int], dim: int = 300,
     return vectors
 
 
-def encode_titles_bert(news: pd.DataFrame, news_index: dict[str, int], tokenizer,
-                       title_length: int = 32) -> torch.Tensor:
-    """Les numéros des tokens BERT de chaque titre : un tenseur (len(news_index) + 1, title_length).
+def encode_categories(news: pd.DataFrame, news_index: dict[str, int],
+                      column: str = "category") -> tuple[torch.Tensor, dict[str, int]]:
+    """Le numéro de la catégorie de chaque article : un tenseur (len(news_index) + 1,), et le numéro de chaque catégorie.
 
-    Chaque ligne : [CLS] les tokens du titre [SEP], puis le token de padding de BERT
-    (tokenizer.pad_token_id, 0 pour bert-base-uncased) ; un titre trop long est coupé, [SEP] gardé.
-    La ligne 0 (l'article de padding) ne contient que des tokens de padding.
+    Les catégories sont numérotées à partir de 1, dans l'ordre alphabétique ; la ligne 0 (l'article de padding) vaut 0.
+    Exemple : catégories ["sports", "news", "sports"]  ->  {"news": 1, "sports": 2}, tenseur [0, 2, 1, 2]
+    """
+    names = sorted(news[column].unique())
+    category_index = {}
+    for number, name in enumerate(names, start=1):
+        category_index[name] = number
+
+    categories = torch.zeros(len(news_index) + 1, dtype=torch.long)
+    for news_id, name in news[column].items():
+        categories[news_index[news_id]] = category_index[name]
+
+    return categories, category_index
+
+
+def encode_titles_bert(news: pd.DataFrame, news_index: dict[str, int], tokenizer,
+                       title_length: int = 32, column: str = "title") -> torch.Tensor:
+    """Les numéros des tokens BERT de chaque titre (ou d'une autre colonne, ex. column="abstract") :
+    un tenseur (len(news_index) + 1, title_length).
+
+    Chaque ligne : [CLS] les tokens du texte [SEP], puis le token de padding de BERT
+    (tokenizer.pad_token_id, 0 pour bert-base-uncased) ; un texte trop long est coupé, [SEP] gardé.
+    Un texte vide et la ligne 0 (l'article de padding) ne contiennent que des tokens de padding.
     """
     tokens = torch.full((len(news_index) + 1, title_length), tokenizer.pad_token_id, dtype=torch.long)
 
-    titles = news["title"].tolist()
-    encoded = tokenizer(titles, max_length=title_length, truncation=True, padding="max_length")
+    texts = news[column].tolist()
+    encoded = tokenizer(texts, max_length=title_length, truncation=True, padding="max_length")
 
-    for news_id, numbers in zip(news.index, encoded["input_ids"]):
+    for news_id, text, numbers in zip(news.index, texts, encoded["input_ids"]):
+        if not text.strip():
+            continue                        # texte vide : pas même [CLS] [SEP], la vue ne comptera pas
         row = news_index[news_id]
         tokens[row] = torch.tensor(numbers, dtype=torch.long)
 

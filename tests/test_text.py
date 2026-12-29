@@ -9,7 +9,8 @@ import pandas as pd
 import torch
 from transformers import AutoTokenizer
 
-from newsrec.data.text import build_vocab, encode_titles, encode_titles_bert, load_glove, tokenize
+from newsrec.data.text import (build_vocab, encode_categories, encode_titles, encode_titles_bert,
+                               load_glove, tokenize)
 
 
 # --- tokenize -----------------------------------------------------------------------------
@@ -43,7 +44,9 @@ def test_build_vocab_passe_par_tokenize():
 
 # --- encode_titles ------------------------------------------------------------------------
 
-NEWS = pd.DataFrame({"title": ["Dogs love dogs", "Cats", "A very strange long title"]},
+NEWS = pd.DataFrame({"title": ["Dogs love dogs", "Cats", "A very strange long title"],
+                     "abstract": ["Dogs love parks", "", "A long title"],
+                     "category": ["sports", "news", "sports"]},
                     index=pd.Index(["N1", "N2", "N3"], name="news_id"))
 NEWS_INDEX = {"N1": 1, "N2": 2, "N3": 3}
 VOCAB = {"dogs": 1, "love": 2, "cats": 3, "a": 4, "very": 5, "long": 6, "title": 7}   # sans "strange"
@@ -71,6 +74,29 @@ def test_encode_titles_saute_les_mots_inconnus_puis_coupe():
 def test_encode_titles_suit_news_index():
     words = encode_titles(NEWS, {"N1": 3, "N2": 2, "N3": 1}, VOCAB, title_length=4)
     assert words[3].tolist() == [1, 2, 1, 0]     # N1 est maintenant à la ligne 3
+
+
+# --- load_glove ---------------------------------------------------------------------------
+
+def test_encode_titles_une_autre_colonne():
+    words = encode_titles(NEWS, NEWS_INDEX, VOCAB, title_length=4, column="abstract")
+    assert words[1].tolist() == [1, 2, 0, 0]                        # "Dogs love parks" : parks inconnu
+    assert words[2].tolist() == [0, 0, 0, 0]                        # abstract vide
+    assert words[3].tolist() == [4, 6, 7, 0]                        # "A long title"
+
+
+# --- encode_categories --------------------------------------------------------------------
+
+def test_encode_categories_ordre_alphabetique_et_padding():
+    categories, category_index = encode_categories(NEWS, NEWS_INDEX)
+    assert category_index == {"news": 1, "sports": 2}
+    assert categories.tolist() == [0, 2, 1, 2]                      # ligne 0 : l'article de padding
+    assert categories.dtype == torch.long
+
+
+def test_encode_categories_suit_news_index():
+    categories, _ = encode_categories(NEWS, {"N1": 2, "N2": 1, "N3": 3})
+    assert categories.tolist() == [0, 1, 2, 2]                      # N2 (news) est à la ligne 1
 
 
 # --- load_glove ---------------------------------------------------------------------------
@@ -128,3 +154,10 @@ def test_encode_titles_bert_suit_news_index(tiny_bert_dir):
     tokens = encode_titles_bert(NEWS, {"N1": 3, "N2": 2, "N3": 1}, tokenizer, title_length=6)
     assert tokens[3].tolist() == [2, 5, 6, 5, 3, 0]                 # N1 est à la ligne 3
     assert tokens[2].tolist() == [2, 8, 3, 0, 0, 0]
+
+
+def test_encode_titles_bert_une_autre_colonne_texte_vide_en_padding(tiny_bert_dir):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_bert_dir)
+    tokens = encode_titles_bert(NEWS, NEWS_INDEX, tokenizer, title_length=6, column="abstract")
+    assert tokens[1].tolist() == [2, 5, 6, 7, 3, 0]                 # [CLS] dogs love parks [SEP]
+    assert tokens[2].tolist() == [0] * 6                            # abstract vide : pas même [CLS] [SEP]

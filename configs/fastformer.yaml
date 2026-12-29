@@ -5,6 +5,7 @@ model: fastformer
 epochs: 3
 batch_size: 128
 lr: 0.0003
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
 n_negatives: 4      # négatifs tirés pour chaque clic
 weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
 max_history: 50     # clics les plus récents gardés dans l'historique
@@ -17,3 +18,4 @@ model_args:         # réglages propres au modèle (arguments de build_fastforme
   dim: 256                                   # taille des vecteurs des titres et de l'utilisateur
   n_heads: 16                                # têtes de Fastformer (dim doit en être un multiple)
   dropout: 0.2                               # sur les vecteurs des mots, pendant l'entraînement
+  multi_view: false                          # true : titre + abstract + catégorie (voir fastformer_multi_view.yaml)

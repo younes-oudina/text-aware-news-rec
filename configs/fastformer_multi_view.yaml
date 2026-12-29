@@ -1,0 +1,25 @@
+# Fastformer multi-vues : uv run train --config configs/fastformer_multi_view.yaml
+# Articles : titre, abstract et catégorie, une vue chacun, puis une somme pondérée par attention (comme
+# NAML) ; utilisateur : Fastformer user ; score = produit scalaire. Les mêmes réglages que
+# fastformer.yaml, avec lr à 1e-4.
+# Avant : bash scripts/download_glove.sh (data/glove/glove.6B.300d.txt, 1 Go).
+model: fastformer_multi_view
+epochs: 3
+batch_size: 128
+lr: 0.0001
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:         # réglages propres au modèle (arguments de build_fastformer, avec multi_view=True)
+  title_encoder: glove                       # glove (bert marche aussi, mais il faut un gros GPU)
+  glove_path: data/glove/glove.6B.300d.txt   # sans : des vecteurs de mots tirés au hasard
+  title_length: 20                           # mots par titre : 99 % des titres en ont au plus 20
+  abstract_length: 50                        # mots par abstract : 70 % des abstracts en ont au plus 50
+  use_category: true                         # la vue catégorie (false : titre + abstract seulement)
+  category_dim: 100                          # taille du vecteur de chaque catégorie, avant la couche dense
+  dim: 256                                   # taille des vecteurs des articles et de l'utilisateur
+  n_heads: 16                                # têtes de Fastformer (dim doit en être un multiple)
+  dropout: 0.2                               # sur les vecteurs des mots, pendant l'entraînement

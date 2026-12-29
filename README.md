@@ -70,7 +70,9 @@ uv run train --help                                     # all options
 
 **GPU**: `uv sync` installs the CPU version of PyTorch (`[tool.uv.sources]` in `pyproject.toml`). On a machine with an NVIDIA GPU, remove the `torch = …` line of `[tool.uv.sources]`, then run `uv sync` again: PyPI's PyTorch for Linux includes CUDA, and `--device auto` then uses the GPU.
 
-**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_bert.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
+**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_bert.yaml`, `fastformer_multi_view.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
+
+**Early stopping**: `--patience 2` (also `patience:` in the YAML files) stops after 2 epochs in a row without a better valid AUC; the best epoch is kept.
 
 `--test` also evaluates on the test set: do it only once, at the end, with the settings chosen on valid.
 
@@ -101,7 +103,7 @@ model = load_model("results/subcategory_20261225-145519", data, news_index)
 
 **Models**: the code is in `src/newsrec/models/` (one file per model); trained models are in `results/<model>_<date>/model.pt`. To add one: write it in `src/newsrec/models/<name>.py`, export it in `models/__init__.py`, add it to `MODELS` and `build_model` in `train.py`, and write its settings in `configs/<name>.yaml`. It then shows up in notebook 03 and is checked by the tests common to all models (`tests/test_train.py`).
 
-**Fastformer** (Wu et al., 2021, [arXiv:2108.09084](https://arxiv.org/abs/2108.09084)): each title is encoded by GloVe + a Fastformer, or by BERT with `title_encoder: bert`; the user by a Fastformer over the clicked titles; score = dot product (`src/newsrec/models/fastformer.py`).
+**Fastformer** (Wu et al., 2021, [arXiv:2108.09084](https://arxiv.org/abs/2108.09084)): each title is encoded by GloVe + a Fastformer, or by BERT with `title_encoder: bert`; the user by a Fastformer over the clicked titles; score = dot product (`src/newsrec/models/fastformer.py`). With `multi_view: true`, or the model `fastformer_multi_view`, the title and the abstract (GloVe or BERT) and the category (`use_category`) each have their own encoder, fused by attention, as in NAML (Wu et al., 2019, [arXiv:1907.05576](https://arxiv.org/abs/1907.05576)).
 
 ## Usage
 

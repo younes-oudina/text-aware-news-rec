@@ -15,6 +15,7 @@ Ou avec les réglages d'un fichier de configs/ (une option tapée remplace celle
     uv run train --config configs/subcategory.yaml --epochs 1
 
 Sur le GPU s'il y en a un (défaut : --device auto), ou en le forçant : --device cpu, --device cuda.
+Arrêt anticipé après 2 époques de suite sans meilleure AUC sur valid : --patience 2.
 
 Reprendre un entraînement interrompu (il repart au début de l'époque coupée) :
 
@@ -50,7 +51,7 @@ from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel, build_fastformer
 
-MODELS = ["popularity", "subcategory", "fastformer"]
+MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
 
@@ -88,8 +89,12 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim
 def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         news_index: dict[str, int], epochs: int = 3, batch_size: int = 128, lr: float = 1e-3,
         n_negatives: int = 4, history_length: int | None = None, weight_decay: float = 0.0,
-        seed: int = 0, verbose: bool = True, checkpoint: str | Path | None = None) -> pd.DataFrame:
+        seed: int = 0, verbose: bool = True, checkpoint: str | Path | None = None,
+        patience: int | None = None) -> pd.DataFrame:
     """Entraîne le modèle et revient à la meilleure époque sur valid (AUC) ; renvoie l'historique.
+
+    patience : arrêt anticipé après patience époques de suite sans meilleure AUC sur valid
+    (une égalité compte comme un progrès) ; None : toutes les époques.
 
     checkpoint : fichier de reprise écrit après chaque époque ; s'il existe déjà, l'entraînement
     reprend après la dernière époque terminée, exactement comme s'il n'avait pas été coupé.
@@ -104,6 +109,7 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
     rows = []
     best_auc = -1.0
     best_state = None
+    bad_epochs = 0        # époques de suite sans meilleure AUC sur valid (arrêt anticipé)
     first_epoch = 1
 
     # reprise : on recharge tout ce qu'il faut pour continuer à l'identique
@@ -114,12 +120,19 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         rows = state["rows"]
         best_auc = state["best_auc"]
         best_state = state["best_state"]
+        bad_epochs = state.get("bad_epochs", 0)         # 0 pour un point de reprise plus ancien
         torch.set_rng_state(state["rng"])               # mêmes batchs et mêmes négatifs ensuite
         first_epoch = state["epoch"] + 1
         if verbose:
             print(f"resumed after epoch {state['epoch']}")
 
     for epoch in range(first_epoch, epochs + 1):
+        # arrêt anticipé : patience époques de suite sans progrès (vérifié aussi après une reprise)
+        if patience is not None and bad_epochs >= patience:
+            if verbose:
+                print(f"early stopping after epoch {epoch - 1}: no better valid AUC for {patience} epochs")
+            break
+
         # une barre par époque : la perte pendant l'entraînement, puis l'AUC sur valid à la fin
         bar = tqdm(total=len(loader), desc=f"epoch {epoch}/{epochs}", unit="batch",
                    mininterval=0.5, disable=not verbose)
@@ -135,6 +148,9 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
             if row["AUC"] >= best_auc:
                 best_auc = row["AUC"]
                 best_state = copy.deepcopy(model.state_dict())
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
 
         rows.append(row)
 
@@ -147,6 +163,7 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
                 "rows": rows,
                 "best_auc": best_auc,
                 "best_state": best_state,
+                "bad_epochs": bad_epochs,
                 "rng": torch.get_rng_state(),
             }, checkpoint)
 
@@ -163,13 +180,15 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
 
 
 def build_model(name: str, data: MindData, news_index: dict[str, int], **model_args) -> nn.Module:
-    """Crée le modèle `name` ("popularity", "subcategory" ou "fastformer") ; model_args : ses réglages, ex. dim=32."""
+    """Crée le modèle `name` (un nom de MODELS) ; model_args : ses réglages, ex. dim=32."""
     if name == "popularity":
         return PopularityModel(train_clicks(data.train), news_index, **model_args)
     if name == "subcategory":
         return SubcategoryModel(data.news, news_index, **model_args)
     if name == "fastformer":
         return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_multi_view":   # titre + abstract + catégorie
+        return build_fastformer(data.news, news_index, multi_view=True, **model_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
 
 
@@ -229,6 +248,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--n-negatives", type=int, default=4)
+    parser.add_argument("--patience", type=int, default=None,
+                        help="arrêt anticipé : après N époques de suite sans meilleure AUC sur valid (défaut : aucun)")
     parser.add_argument("--weight-decay", type=float, default=0.0,
                         help="régularisation L2 des poids (0 = aucune), ex. 1e-4")
     parser.add_argument("--max-history", type=int, default=50)
@@ -301,7 +322,7 @@ def main():
                           batch_size=config["batch_size"], lr=config["lr"],
                           n_negatives=config["n_negatives"],
                           weight_decay=config.get("weight_decay", 0.0), seed=config["seed"],
-                          checkpoint=checkpoint)
+                          checkpoint=checkpoint, patience=config.get("patience"))
         except KeyboardInterrupt:                  # Ctrl+C : on dit comment reprendre
             if run_dir is not None:
                 print(f"\ninterrompu ; pour reprendre : uv run train --resume {short(run_dir)}")

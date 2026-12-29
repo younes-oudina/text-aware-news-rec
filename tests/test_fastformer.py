@@ -16,8 +16,8 @@ from transformers import AutoModel
 
 from newsrec.data.text import build_vocab
 from newsrec.models.fastformer import (AttentionPooling, BertTitleEncoder, FastAttention,
-                                       FastformerModel, TitleEncoder, UserEncoder,
-                                       build_fastformer, masked_softmax)
+                                       FastformerModel, MultiViewEncoder, TitleEncoder,
+                                       UserEncoder, build_fastformer, masked_softmax)
 from newsrec.train import fit
 
 DIM, HEADS = 8, 2   # petites tailles pour des tests rapides
@@ -244,7 +244,10 @@ def test_user_encoder_historique_vide_vecteur_nul():
 # --- FastformerModel ----------------------------------------------------------------------
 
 NEWS = pd.DataFrame({"title": ["Dogs love parks", "Cats sleep all day", "Stocks fall again",
-                               "Dogs love parks", "New phone released", "Rain expected tomorrow"]},
+                               "Dogs love parks", "New phone released", "Rain expected tomorrow"],
+                     "abstract": ["Dogs run in the park", "", "Markets drop again",
+                                  "A city park opens", "", "Clouds and wind"],
+                     "category": ["lifestyle", "lifestyle", "finance", "news", "tech", "weather"]},
                     index=pd.Index([f"N{i}" for i in range(1, 7)], name="news_id"))
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
 
@@ -445,3 +448,145 @@ def test_model_bert_apprend_avec_fit_sans_toucher_aux_couches_figees(tiny_bert_d
         assert torch.equal(value, frozen_before[name])              # la couche figée n'a pas bougé
     assert any(not torch.equal(value, trained_before[name])         # la dernière couche, si
                for name, value in layers[1].state_dict().items())
+
+
+# --- MultiViewEncoder : titre, abstract et catégorie (fastformer_multi_view) ---------------
+# catégories de NEWS par ordre alphabétique : finance = 1, lifestyle = 2, news = 3, tech = 4, weather = 5
+
+def multi_view_model():
+    torch.manual_seed(0)
+    return build_fastformer(NEWS, NEWS_INDEX, title_length=4, abstract_length=5, word_dim=12,
+                            dim=DIM, n_heads=HEADS, multi_view=True)
+
+
+def test_build_fastformer_multi_view_titre_abstract_categorie():
+    model = multi_view_model()
+    vocab = build_vocab(list(NEWS["title"]) + list(NEWS["abstract"]))
+    assert isinstance(model.news_encoder, MultiViewEncoder)
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 4 + 5 + 1)    # titre | abstract | catégorie
+    row = model.news_words[1].tolist()                                    # N1
+    assert row[:4] == [vocab["dogs"], vocab["love"], vocab["parks"], 0]
+    assert row[4:9] == [vocab["dogs"], vocab["run"], vocab["in"], vocab["the"], vocab["park"]]
+    assert row[9] == 2                                                    # lifestyle
+    assert model.news_words[2, 4:9].tolist() == [0] * 5                   # N2 : abstract vide
+    assert model.news_words[0].tolist() == [0] * 10                       # l'article de padding
+    weight = model.news_encoder.title_encoder.embedding.weight
+    assert weight.shape[0] == len(vocab) + 1                              # les mots des abstracts aussi
+
+
+def test_multi_view_les_deux_textes_ont_les_memes_vecteurs_de_mots():
+    encoder = multi_view_model().news_encoder
+    assert encoder.abstract_encoder.embedding is encoder.title_encoder.embedding
+
+
+def test_multi_view_poids_egaux_donne_la_moyenne_des_vues():
+    model = multi_view_model().eval()
+    encoder = model.news_encoder
+    words = model.news_words[torch.tensor([1, 3])]                        # N1 et N3 : les trois vues
+    with torch.no_grad():
+        encoder.fusion.query.weight.zero_()                               # tous les α égaux : 1/3
+        r_title = encoder.title_encoder(words[:, :4])
+        r_abstract = encoder.abstract_encoder(words[:, 4:9])
+        r_category = torch.relu(encoder.category_proj(encoder.category_embedding(words[:, 9])))
+        expected = (r_title + r_abstract + r_category) / 3
+        assert torch.allclose(encoder(words), expected, atol=1e-6)
+
+
+def test_multi_view_abstract_vide_moyenne_des_deux_autres_vues():
+    model = multi_view_model().eval()
+    encoder = model.news_encoder
+    words = model.news_words[torch.tensor([2])]                           # N2 : abstract vide
+    with torch.no_grad():
+        encoder.fusion.query.weight.zero_()                               # α égaux entre les vues présentes
+        r_title = encoder.title_encoder(words[:, :4])
+        r_category = torch.relu(encoder.category_proj(encoder.category_embedding(words[:, 9])))
+        assert torch.allclose(encoder(words), (r_title + r_category) / 2, atol=1e-6)   # pas / 3
+
+
+def test_multi_view_un_abstract_vide_ne_compte_pas():
+    model = multi_view_model().eval()
+    encoder = model.news_encoder
+    empty = model.news_words[torch.tensor([2])]                           # N2 : abstract vide
+    full = model.news_words[torch.tensor([1])]                            # N1 : abstract présent
+    with torch.no_grad():
+        before_empty, before_full = encoder(empty), encoder(full)
+        for layer in [encoder.abstract_encoder.fastformer, encoder.abstract_encoder.pooling]:
+            for p in layer.parameters():                                  # la vue abstract seulement
+                p.add_(1.0)
+        assert torch.allclose(encoder(empty), before_empty, atol=1e-6)
+        assert not torch.allclose(encoder(full), before_full, atol=1e-6)
+
+
+def test_multi_view_article_de_padding_vecteur_nul():
+    model = multi_view_model().eval()
+    with torch.no_grad():
+        out = model.news_encoder(model.news_words[torch.tensor([0])])
+    assert torch.equal(out, torch.zeros(1, DIM))
+
+
+def test_multi_view_scores_et_apprentissage():
+    model = multi_view_model().eval()
+    with torch.no_grad():
+        scores = model(*batch())
+    assert scores.shape == (2, 3)
+    assert torch.isfinite(scores).all()
+    history = fit(model, make_behaviors(32), None, NEWS_INDEX, epochs=5, batch_size=8, lr=1e-2,
+                  verbose=False)
+    assert history["loss"].iloc[-1] < history["loss"].iloc[0]
+
+
+def test_multi_view_sans_categorie(tiny_bert_dir):
+    torch.manual_seed(0)
+    model = build_fastformer(NEWS, NEWS_INDEX, title_length=4, abstract_length=5, word_dim=12,
+                             dim=DIM, n_heads=HEADS, multi_view=True, use_category=False).eval()
+    encoder = model.news_encoder
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 4 + 5)        # titre | abstract
+    assert not hasattr(encoder, "category_embedding")
+    words = model.news_words[torch.tensor([1, 3])]
+    with torch.no_grad():
+        encoder.fusion.query.weight.zero_()                               # α égaux : 1/2 chacun
+        expected = (encoder.title_encoder(words[:, :4]) + encoder.abstract_encoder(words[:, 4:])) / 2
+        assert torch.allclose(encoder(words), expected, atol=1e-6)
+
+
+# --- le multi-vues avec BERT : titre et abstract par le même BERT --------------------------
+
+def bert_multi_view_model(tiny_bert_dir, **kwargs):
+    torch.manual_seed(0)
+    return build_fastformer(NEWS, NEWS_INDEX, title_encoder="bert", bert_name=str(tiny_bert_dir),
+                            title_length=6, abstract_length=7, dim=DIM, n_heads=HEADS,
+                            multi_view=True, **kwargs)
+
+
+def test_multi_view_bert_tokens_et_meme_bert(tiny_bert_dir):
+    model = bert_multi_view_model(tiny_bert_dir)
+    encoder = model.news_encoder
+    assert isinstance(encoder, MultiViewEncoder)
+    assert isinstance(encoder.title_encoder, BertTitleEncoder)
+    assert encoder.abstract_encoder.bert is encoder.title_encoder.bert   # un seul BERT
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6 + 7 + 1)    # titre | abstract | catégorie
+    assert model.news_words[1, :6].tolist() == [2, 5, 6, 7, 3, 0]        # [CLS] dogs love parks [SEP]
+    assert model.news_words[2, 6:13].tolist() == [0] * 7                 # N2 : abstract vide, que du padding
+    assert model.news_words[1, 13].item() == 2                           # lifestyle
+
+
+def test_multi_view_bert_abstract_vide_ne_compte_pas(tiny_bert_dir):
+    model = bert_multi_view_model(tiny_bert_dir).eval()
+    encoder = model.news_encoder
+    empty = model.news_words[torch.tensor([2])]                          # N2 : abstract vide
+    full = model.news_words[torch.tensor([1])]
+    with torch.no_grad():
+        before_empty, before_full = encoder(empty), encoder(full)
+        for layer in [encoder.abstract_encoder.proj, encoder.abstract_encoder.pooling]:
+            for p in layer.parameters():                                 # la vue abstract seulement
+                p.add_(1.0)
+        assert torch.allclose(encoder(empty), before_empty, atol=1e-6)
+        assert not torch.allclose(encoder(full), before_full, atol=1e-6)
+
+
+def test_multi_view_bert_apprend_avec_fit(tiny_bert_dir):
+    model = bert_multi_view_model(tiny_bert_dir, bert_trainable_layers=1, use_category=False)
+    assert model.news_words.shape[1] == 6 + 7                            # sans la catégorie
+    history = fit(model, make_behaviors(32), None, NEWS_INDEX, epochs=5, batch_size=8, lr=1e-2,
+                  verbose=False)
+    assert history["loss"].iloc[-1] < history["loss"].iloc[0]
