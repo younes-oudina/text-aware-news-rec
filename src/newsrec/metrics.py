@@ -221,7 +221,7 @@ def evaluate_by_group(long: pd.DataFrame, group_col: str, score_col: str = "scor
     Renvoie un DataFrame : une ligne par valeur de group_col, colonnes METRICS + ["impressions"].
     """
     rows = {}
-    for group, part in long.groupby(group_col):
+    for group, part in long.groupby(group_col, observed=True):   # sans les groupes vides, avec tout pandas
         # part : seulement les candidats de ce groupe, dans chaque impression
         rows[group] = evaluate(part, score_col, seed)
 

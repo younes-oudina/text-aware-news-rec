@@ -48,10 +48,11 @@ from newsrec.data.sampling import TrainDataset
 from newsrec.device import get_device, model_device, to_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
-from newsrec.models import PopularityModel, SubcategoryModel
+from newsrec.models import PopularityModel, SubcategoryModel, build_fastformer
 
-MODELS = ["popularity", "subcategory"]
+MODELS = ["popularity", "subcategory", "fastformer"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
+CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
 
 
 def softmax_loss(scores: torch.Tensor) -> torch.Tensor:
@@ -162,11 +163,13 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
 
 
 def build_model(name: str, data: MindData, news_index: dict[str, int], **model_args) -> nn.Module:
-    """Crée le modèle `name` ("popularity" ou "subcategory") ; model_args : ses réglages, ex. dim=32."""
+    """Crée le modèle `name` ("popularity", "subcategory" ou "fastformer") ; model_args : ses réglages, ex. dim=32."""
     if name == "popularity":
         return PopularityModel(train_clicks(data.train), news_index, **model_args)
     if name == "subcategory":
         return SubcategoryModel(data.news, news_index, **model_args)
+    if name == "fastformer":
+        return build_fastformer(data.news, news_index, **model_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
 
 

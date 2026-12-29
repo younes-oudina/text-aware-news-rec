@@ -1,0 +1,19 @@
+# Fastformer avec BERT pour les titres : uv run train --config configs/fastformer_bert.yaml
+# Titres : BERT + pooling ; utilisateur : Fastformer user ; score = produit scalaire.
+# BERT est téléchargé au premier lancement (bert-base-uncased : 440 Mo). Un GPU est conseillé.
+model: fastformer
+epochs: 3
+batch_size: 64      # plus petit qu'avec GloVe : BERT prend beaucoup de mémoire
+lr: 0.00005         # petit pas : on ajuste BERT, déjà entraîné
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:         # réglages propres au modèle (arguments de build_fastformer)
+  title_encoder: bert
+  bert_name: bert-base-uncased   # un modèle de type BERT de Hugging Face
+  bert_trainable_layers: 2       # dernières couches de BERT ajustées (0 = BERT figé)
+  title_length: 32               # tokens par titre, [CLS] et [SEP] compris : 99 % en ont au plus 29
+  dim: 256                       # taille des vecteurs des titres et de l'utilisateur
+  n_heads: 16                    # têtes du Fastformer user

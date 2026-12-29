@@ -12,6 +12,7 @@ dependencies = [
     "pyyaml>=6.0.5",
     "torch>=2.16.0",
     "tqdm>=4.70.2",
+    "transformers>=5.27.1",
 ]
 
 [project.scripts]

@@ -1,0 +1,447 @@
+"""Tests de newsrec.models.fastformer. Lancer : uv run pytest tests/test_fastformer.py
+
+Pas besoin de MIND, de GloVe ni de BERT : de petits vecteurs de mots tirés au hasard, des
+titres fabriqués, des couches réglées à la main (identité, poids nuls) pour calculer les sorties
+attendues à la main, et le BERT minuscule de tests/conftest.py.
+"""
+
+import copy
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from transformers import AutoModel
+
+from newsrec.data.text import build_vocab
+from newsrec.models.fastformer import (AttentionPooling, BertTitleEncoder, FastAttention,
+                                       FastformerModel, TitleEncoder, UserEncoder,
+                                       build_fastformer, masked_softmax)
+from newsrec.train import fit
+
+DIM, HEADS = 8, 2   # petites tailles pour des tests rapides
+
+
+def random_word_vectors(n_words=10, word_dim=12):
+    torch.manual_seed(0)
+    vectors = torch.randn(n_words + 1, word_dim)
+    vectors[0] = 0                               # le mot 0 est le padding
+    return vectors
+
+
+def identity_attention(dim, n_heads=1):
+    """FastAttention avec query = key = value = out = identité et w_q = w_k = 0 (α et β uniformes)."""
+    attention = FastAttention(dim, dim, n_heads)
+    with torch.no_grad():
+        for layer in [attention.query, attention.key, attention.value, attention.out]:
+            layer.weight.copy_(torch.eye(dim))
+            layer.bias.zero_()
+        for layer in [attention.w_q, attention.w_k]:
+            layer.weight.zero_()
+            layer.bias.zero_()
+    return attention
+
+
+# --- masked_softmax -----------------------------------------------------------------------
+
+def test_masked_softmax_sans_masque_est_le_softmax():
+    scores = torch.tensor([[1.0, 2.0, 3.0], [0.0, 0.0, 5.0]])
+    mask = torch.ones(2, 3, dtype=torch.bool)
+    assert torch.allclose(masked_softmax(scores, mask), torch.softmax(scores, dim=-1))
+
+
+def test_masked_softmax_positions_masquees_a_zero():
+    weights = masked_softmax(torch.tensor([[1.0, 2.0, 3.0]]), torch.tensor([[True, True, False]]))
+    expected = torch.softmax(torch.tensor([1.0, 2.0]), dim=0)
+    assert torch.allclose(weights[0, :2], expected)
+    assert weights[0, 2] == 0
+
+
+def test_masked_softmax_ligne_entierement_masquee():
+    weights = masked_softmax(torch.tensor([[1.0, 2.0]]), torch.tensor([[False, False]]))
+    assert torch.equal(weights, torch.zeros(1, 2))   # pas de NaN
+
+
+# --- FastAttention ------------------------------------------------------------------------
+
+def test_fast_attention_n_heads_divise_dim():
+    with pytest.raises(ValueError):
+        FastAttention(12, 10, n_heads=3)
+
+
+def test_fast_attention_calcul_a_la_main():
+    # q = k = v = x = [[1, 2], [3, 4]] ; α uniforme -> global_q = [2, 3]
+    # p = [2, 3] * x = [[2, 6], [6, 12]] ; β uniforme -> global_k = [4, 9]
+    # u = [4, 9] * x = [[4, 18], [12, 36]] ; sortie = u + q = [[5, 20], [15, 40]]
+    x = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
+    out = identity_attention(2)(x, torch.ones(1, 2, dtype=torch.bool))
+    assert torch.allclose(out, torch.tensor([[[5.0, 20.0], [15.0, 40.0]]]))
+
+
+def test_fast_attention_ignore_les_positions_masquees():
+    # même calcul : la 3e position est masquée, elle ne compte dans aucune des deux moyennes
+    x = torch.tensor([[[1.0, 2.0], [3.0, 4.0], [100.0, -7.0]]])
+    out = identity_attention(2)(x, torch.tensor([[True, True, False]]))
+    assert torch.allclose(out[0, :2], torch.tensor([[5.0, 20.0], [15.0, 40.0]]))
+
+
+def test_fast_attention_chaque_tete_a_son_alpha():
+    # 2 têtes d'une dimension ; la tête 0 regarde la position 0, la tête 1 la position 1 :
+    # global_q = [x_00, x_11] = [1, 1] ; p = x ; β uniforme -> global_k = [0,5 ; 0,5]
+    # u = [0,5 ; 0,5] * x ; sortie = u + q = [[1,5 ; 0], [0 ; 1,5]]
+    attention = identity_attention(2, n_heads=2)
+    with torch.no_grad():
+        attention.w_q.weight.copy_(torch.tensor([[100.0, 0.0], [0.0, 100.0]]))
+    x = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
+    out = attention(x, torch.ones(1, 2, dtype=torch.bool))
+    assert torch.allclose(out, torch.tensor([[[1.5, 0.0], [0.0, 1.5]]]), atol=1e-4)
+
+
+def fast_attention_by_hand(attention, x, mask):
+    """Les 5 étapes de FastAttention pour une séquence x (N, in_dim), tête par tête (lent mais lisible)."""
+    d = attention.head_dim
+    kept = mask                                          # les positions qui comptent
+    q, k, v = attention.query(x), attention.key(x), attention.value(x)   # (N, dim)
+
+    # 1. α par tête, puis global_q
+    scores_q = attention.w_q(q) / math.sqrt(d)           # (N, n_heads)
+    global_q = torch.zeros(q.shape[1])
+    for head in range(attention.n_heads):
+        cols = slice(head * d, (head + 1) * d)
+        alpha = torch.softmax(scores_q[kept, head], dim=0)
+        global_q[cols] = (alpha[:, None] * q[kept, cols]).sum(0)
+
+    # 2. p = global_q * k
+    p = global_q * k
+
+    # 3. β par tête, puis global_k
+    scores_k = attention.w_k(p) / math.sqrt(d)
+    global_k = torch.zeros(q.shape[1])
+    for head in range(attention.n_heads):
+        cols = slice(head * d, (head + 1) * d)
+        beta = torch.softmax(scores_k[kept, head], dim=0)
+        global_k[cols] = (beta[:, None] * p[kept, cols]).sum(0)
+
+    # 4. et 5.
+    u = global_k * v
+    return attention.out(u) + q
+
+
+def test_fast_attention_suit_les_formules():
+    # des poids tirés au hasard, 2 têtes de 4 dimensions, la dernière position masquée
+    torch.manual_seed(0)
+    attention = FastAttention(6, DIM, HEADS)
+    x = torch.randn(2, 5, 6)
+    mask = torch.tensor([[True, True, True, True, False], [True, True, True, True, True]])
+    with torch.no_grad():
+        out = attention(x, mask)
+        for b in range(2):
+            expected = fast_attention_by_hand(attention, x[b], mask[b])
+            assert torch.allclose(out[b][mask[b]], expected[mask[b]], atol=1e-5)
+
+
+def test_fast_attention_forme():
+    attention = FastAttention(12, DIM, HEADS)                       # 12 -> 8, comme 300 -> 256
+    out = attention(torch.randn(3, 5, 12), torch.ones(3, 5, dtype=torch.bool))
+    assert out.shape == (3, 5, DIM)
+
+
+def test_fast_attention_sequence_vide_sans_nan():
+    out = FastAttention(12, DIM, HEADS)(torch.randn(1, 4, 12), torch.zeros(1, 4, dtype=torch.bool))
+    assert torch.isfinite(out).all()
+
+
+# --- AttentionPooling ---------------------------------------------------------------------
+
+def test_pooling_poids_uniformes_donne_la_moyenne():
+    pooling = AttentionPooling(2, hidden=3)
+    with torch.no_grad():
+        pooling.query.weight.zero_()                                # tous les scores à 0
+    x = torch.tensor([[[1.0, 2.0], [3.0, 4.0], [50.0, 50.0]]])
+    out = pooling(x, torch.tensor([[True, True, False]]))           # la 3e position ne compte pas
+    assert torch.allclose(out, torch.tensor([[2.0, 3.0]]))
+
+
+def test_pooling_suit_la_formule():
+    torch.manual_seed(0)
+    pooling = AttentionPooling(DIM, hidden=5)
+    x = torch.randn(1, 4, DIM)
+    mask = torch.tensor([[True, True, True, False]])
+    with torch.no_grad():
+        # poids_i = softmax_i(query(tanh(proj(x_i)))) sur les 3 premières positions
+        scores = pooling.query(torch.tanh(pooling.proj(x[0, :3]))).squeeze(-1)    # (3,)
+        weights = torch.softmax(scores, dim=0)
+        expected = (weights[:, None] * x[0, :3]).sum(0)
+        assert torch.allclose(pooling(x, mask)[0], expected, atol=1e-6)
+
+
+def test_pooling_forme_et_sequence_vide():
+    pooling = AttentionPooling(DIM)
+    out = pooling(torch.randn(3, 5, DIM), torch.tensor([[True] * 5, [True, False, False, False, False],
+                                                        [False] * 5]))
+    assert out.shape == (3, DIM)
+    assert torch.equal(out[2], torch.zeros(DIM))                    # séquence vide -> vecteur nul
+
+
+# --- TitleEncoder et UserEncoder ----------------------------------------------------------
+
+def test_title_encoder_forme():
+    encoder = TitleEncoder(random_word_vectors(), DIM, HEADS).eval()
+    words = torch.randint(1, 11, (2, 3, 5))                         # (B, C, L)
+    assert encoder(words).shape == (2, 3, DIM)
+
+
+def test_title_encoder_part_des_vecteurs_donnes_et_les_ajuste():
+    vectors = random_word_vectors()
+    encoder = TitleEncoder(vectors, DIM, HEADS)
+    assert torch.equal(encoder.embedding.weight, vectors)
+    assert encoder.embedding.weight.requires_grad
+
+
+def test_title_encoder_le_padding_ne_change_rien():
+    encoder = TitleEncoder(random_word_vectors(), DIM, HEADS).eval()
+    with torch.no_grad():
+        short = encoder(torch.tensor([[3, 4]]))
+        padded = encoder(torch.tensor([[3, 4, 0, 0]]))
+    assert torch.allclose(short, padded, atol=1e-6)
+
+
+def test_title_encoder_dropout_seulement_en_entrainement():
+    encoder = TitleEncoder(random_word_vectors(), DIM, HEADS, dropout=0.5)
+    words = torch.randint(1, 11, (4, 5))
+    with torch.no_grad():
+        encoder.train()
+        assert not torch.allclose(encoder(words), encoder(words))   # le dropout tire au hasard
+        encoder.eval()
+        assert torch.equal(encoder(words), encoder(words))
+
+
+def test_title_encoder_titre_vide_sans_nan():
+    encoder = TitleEncoder(random_word_vectors(), DIM, HEADS).eval()
+    with torch.no_grad():
+        assert torch.isfinite(encoder(torch.zeros(2, 5, dtype=torch.long))).all()
+
+
+def test_user_encoder_ignore_les_positions_masquees():
+    encoder = UserEncoder(DIM, HEADS).eval()
+    vectors = torch.randn(1, 4, DIM)
+    mask = torch.tensor([[True, True, False, False]])
+    changed = vectors.clone()
+    changed[0, 2:] = 99.0                                           # seulement là où c'est masqué
+    with torch.no_grad():
+        assert torch.allclose(encoder(vectors, mask), encoder(changed, mask), atol=1e-5)
+        assert encoder(vectors, mask).shape == (1, DIM)
+
+
+def test_user_encoder_historique_vide_vecteur_nul():
+    encoder = UserEncoder(DIM, HEADS).eval()
+    with torch.no_grad():
+        out = encoder(torch.randn(2, 3, DIM), torch.zeros(2, 3, dtype=torch.bool))
+    assert torch.equal(out, torch.zeros(2, DIM))
+
+
+# --- FastformerModel ----------------------------------------------------------------------
+
+NEWS = pd.DataFrame({"title": ["Dogs love parks", "Cats sleep all day", "Stocks fall again",
+                               "Dogs love parks", "New phone released", "Rain expected tomorrow"]},
+                    index=pd.Index([f"N{i}" for i in range(1, 7)], name="news_id"))
+NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
+
+
+def small_model():
+    torch.manual_seed(0)
+    return build_fastformer(NEWS, NEWS_INDEX, title_length=4, word_dim=12, dim=DIM, n_heads=HEADS)
+
+
+def batch():
+    """2 impressions : un historique avec du padding et un historique vide ; 3 candidats, dont un 0."""
+    history = torch.tensor([[2, 3, 0], [0, 0, 0]])
+    candidates = torch.tensor([[1, 4, 5], [6, 2, 0]])
+    return history, history != 0, candidates
+
+
+def test_model_un_score_par_candidat():
+    model = small_model().eval()
+    with torch.no_grad():
+        scores = model(*batch())
+    assert scores.shape == (2, 3)
+    assert torch.isfinite(scores).all()
+
+
+def test_model_score_est_le_produit_scalaire():
+    model = small_model().eval()
+    history, history_mask, candidates = batch()
+    with torch.no_grad():
+        u = model.user(history, history_mask)                       # (2, DIM)
+        h = model.news_vectors(candidates)                          # (2, 3, DIM)
+        expected = (h * u[:, None, :]).sum(-1)
+        assert torch.allclose(model(history, history_mask, candidates), expected, atol=1e-5)
+
+
+def test_model_meme_titre_meme_score():
+    model = small_model().eval()                                    # N1 et N4 ont le même titre
+    with torch.no_grad():
+        scores = model(*batch())
+    assert torch.allclose(scores[0, 0], scores[0, 1])
+
+
+def test_model_memes_scores_en_mode_evaluation():
+    model = small_model().eval()                                    # le dropout est coupé
+    with torch.no_grad():
+        assert torch.equal(model(*batch()), model(*batch()))
+
+
+def make_behaviors(n, seed=0):
+    """n impressions de 6 candidats : N1 cliqué, les autres non (comme dans tests/test_train.py)."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n):
+        candidates = [str(c) for c in rng.permutation(list(NEWS_INDEX))]
+        rows.append({"impression_id": i, "user_id": f"U{i % 3}", "time": pd.Timestamp("2019-11-14"),
+                     "history": ["N2", "N3"], "candidates": candidates,
+                     "labels": [int(c == "N1") for c in candidates]})
+    return pd.DataFrame(rows)
+
+
+def test_model_apprend_avec_fit():
+    model = small_model()
+    history = fit(model, make_behaviors(32), None, NEWS_INDEX, epochs=5, batch_size=8, lr=1e-2,
+                  verbose=False)
+    assert history["loss"].iloc[-1] < history["loss"].iloc[0]
+    assert history["loss"].iloc[0] < 2 * math.log(5)                # perte de départ raisonnable
+
+
+# --- build_fastformer ---------------------------------------------------------------------
+
+def test_build_fastformer_sans_glove():
+    model = small_model()
+    vocab = build_vocab(NEWS["title"])
+    assert isinstance(model, FastformerModel)
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 4)       # title_length = 4
+    assert model.news_encoder.embedding.weight.shape == (len(vocab) + 1, 12)
+    assert torch.equal(model.news_encoder.embedding.weight[0], torch.zeros(12))
+
+
+def test_build_fastformer_avec_glove(tmp_path):
+    path = tmp_path / "glove.txt"
+    path.write_text("dogs 0.1 0.2 0.3\nparks 0.4 0.5 0.6\n", encoding="utf-8")
+    model = build_fastformer(NEWS, NEWS_INDEX, glove_path=str(path), title_length=4, word_dim=3,
+                             dim=DIM, n_heads=HEADS)
+    vocab = build_vocab(NEWS["title"])
+    weight = model.news_encoder.embedding.weight
+    assert torch.allclose(weight[vocab["dogs"]], torch.tensor([0.1, 0.2, 0.3]))
+    assert torch.allclose(weight[vocab["parks"]], torch.tensor([0.4, 0.5, 0.6]))
+
+
+def test_build_fastformer_glove_path_relatif_au_projet(tmp_path, monkeypatch):
+    (tmp_path / "glove.txt").write_text("dogs 0.1 0.2 0.3\n", encoding="utf-8")
+    monkeypatch.setattr("newsrec.models.fastformer.PROJECT_DIR", tmp_path)   # le dossier du projet
+    model = build_fastformer(NEWS, NEWS_INDEX, glove_path="glove.txt", title_length=4, word_dim=3,
+                             dim=DIM, n_heads=HEADS)
+    vocab = build_vocab(NEWS["title"])
+    weight = model.news_encoder.embedding.weight
+    assert torch.allclose(weight[vocab["dogs"]], torch.tensor([0.1, 0.2, 0.3]))
+
+
+def test_build_fastformer_longueur_des_titres_par_defaut(tiny_bert_dir):
+    glove = build_fastformer(NEWS, NEWS_INDEX, word_dim=12, dim=DIM, n_heads=HEADS)
+    bert = build_fastformer(NEWS, NEWS_INDEX, title_encoder="bert", bert_name=str(tiny_bert_dir),
+                            dim=DIM, n_heads=HEADS)
+    assert glove.news_words.shape[1] == 20                          # mots
+    assert bert.news_words.shape[1] == 32                           # tokens BERT
+
+
+def test_build_fastformer_title_encoder_inconnu():
+    with pytest.raises(ValueError):
+        build_fastformer(NEWS, NEWS_INDEX, title_encoder="word2vec")
+
+
+# --- news_vectors : chaque article n'est encodé qu'une fois (torch.unique) -----------------
+
+def test_model_news_vectors_comme_sans_unique():
+    model = small_model().eval()
+    ids = torch.tensor([[1, 4, 1, 0], [0, 0, 6, 1]])                # des articles répétés et du padding
+    with torch.no_grad():
+        direct = model.news_encoder(model.news_words[ids])          # chaque place encodée, sans unique
+        assert torch.allclose(model.news_vectors(ids), direct, atol=1e-6)
+
+
+# --- BertTitleEncoder : BERT à la place de GloVe + Fastformer titre ------------------------
+# Le BERT minuscule de tests/conftest.py : 2 couches de 16 nombres, 21 tokens ;
+# [PAD] = 0, [CLS] = 2, [SEP] = 3, dogs = 5, love = 6, parks = 7.
+
+def tiny_bert(tiny_bert_dir):
+    return AutoModel.from_pretrained(tiny_bert_dir, add_pooling_layer=False)
+
+
+def test_bert_title_encoder_forme(tiny_bert_dir):
+    encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM).eval()
+    tokens = torch.randint(2, 21, (2, 3, 5))                        # (B, C, L), sans padding
+    with torch.no_grad():
+        assert encoder(tokens).shape == (2, 3, DIM)
+
+
+def test_bert_title_encoder_le_padding_ne_change_rien(tiny_bert_dir):
+    encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM).eval()
+    with torch.no_grad():
+        short = encoder(torch.tensor([[2, 5, 6, 3]]))               # [CLS] dogs love [SEP]
+        padded = encoder(torch.tensor([[2, 5, 6, 3, 0, 0]]))
+    assert torch.allclose(short, padded, atol=1e-5)
+
+
+def test_bert_title_encoder_titre_vide_vecteur_nul(tiny_bert_dir):
+    encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM).eval()
+    with torch.no_grad():
+        out = encoder(torch.tensor([[2, 5, 3, 0], [0, 0, 0, 0]]))   # un titre, puis l'article de padding
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[1], torch.zeros(DIM))
+
+
+def test_bert_title_encoder_seules_les_dernieres_couches_sont_ajustees(tiny_bert_dir):
+    encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM, trainable_layers=1)
+    layers = encoder.bert.encoder.layer
+    assert not any(p.requires_grad for p in encoder.bert.embeddings.parameters())
+    assert not any(p.requires_grad for p in layers[0].parameters())
+    assert all(p.requires_grad for p in layers[1].parameters())     # la dernière couche
+    assert all(p.requires_grad for p in encoder.proj.parameters())
+    assert all(p.requires_grad for p in encoder.pooling.parameters())
+
+    frozen = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM, trainable_layers=0)
+    assert not any(p.requires_grad for p in frozen.bert.parameters())
+
+    with pytest.raises(ValueError):
+        BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM, trainable_layers=3)   # il n'y en a que 2
+
+
+def bert_model(tiny_bert_dir, **kwargs):
+    torch.manual_seed(0)
+    return build_fastformer(NEWS, NEWS_INDEX, title_encoder="bert", bert_name=str(tiny_bert_dir),
+                            title_length=6, dim=DIM, n_heads=HEADS, **kwargs)
+
+
+def test_build_fastformer_avec_bert(tiny_bert_dir):
+    model = bert_model(tiny_bert_dir).eval()
+    assert isinstance(model.news_encoder, BertTitleEncoder)
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6)       # title_length = 6
+    assert model.news_words[1].tolist() == [2, 5, 6, 7, 3, 0]       # [CLS] dogs love parks [SEP]
+    assert model.news_words[0].tolist() == [0] * 6
+    with torch.no_grad():
+        scores = model(*batch())
+    assert scores.shape == (2, 3)
+    assert torch.isfinite(scores).all()
+
+
+def test_model_bert_apprend_avec_fit_sans_toucher_aux_couches_figees(tiny_bert_dir):
+    model = bert_model(tiny_bert_dir, bert_trainable_layers=1)
+    layers = model.news_encoder.bert.encoder.layer
+    frozen_before = copy.deepcopy(layers[0].state_dict())
+    trained_before = copy.deepcopy(layers[1].state_dict())
+
+    history = fit(model, make_behaviors(32), None, NEWS_INDEX, epochs=5, batch_size=8, lr=1e-2,
+                  verbose=False)
+    assert history["loss"].iloc[-1] < history["loss"].iloc[0]
+    for name, value in layers[0].state_dict().items():
+        assert torch.equal(value, frozen_before[name])              # la couche figée n'a pas bougé
+    assert any(not torch.equal(value, trained_before[name])         # la dernière couche, si
+               for name, value in layers[1].state_dict().items())

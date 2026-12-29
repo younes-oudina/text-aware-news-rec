@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 import torch
 import torch.nn.functional as F
+import yaml
 from torch import nn
 from torch.utils.data import DataLoader
 
@@ -24,11 +25,10 @@ from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
-from newsrec.train import (MODELS, build_model, fit, load_model, main, read_config, save_run,
-                           softmax_loss, train_one_epoch)
+from newsrec.train import (CONFIGS_DIR, MODELS, build_model, fit, load_model, main, read_config,
+                           save_run, softmax_loss, train_one_epoch)
 
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
-CONFIGS_DIR = Path(__file__).resolve().parents[1] / "configs"
 
 
 def make_behaviors(n, seed=0):
@@ -50,7 +50,9 @@ def make_behaviors(n, seed=0):
 
 def make_data():
     """Un petit MindData : 6 articles de 3 sous-catégories, train / valid / test fabriqués."""
-    news = pd.DataFrame({"subcategory": ["golf", "nba", "golf", "movies", "nba", "golf"]},
+    news = pd.DataFrame({"subcategory": ["golf", "nba", "golf", "movies", "nba", "golf"],
+                         "title": ["Dogs love parks", "Cats sleep all day", "Stocks fall again",
+                                   "Dogs love parks", "New phone released", "Rain expected tomorrow"]},
                         index=pd.Index(list(NEWS_INDEX), name="news_id"))
     return MindData(news, make_behaviors(20), make_behaviors(10, seed=1),
                     make_behaviors(10, seed=2))
@@ -475,13 +477,28 @@ def test_main_resume_garde_les_reglages_du_modele(monkeypatch, tmp_path):
     assert load_model(run_dir, make_data(), NEWS_INDEX).subcat.weight.shape[1] == 4
 
 
-@pytest.mark.parametrize("name", MODELS)
-def test_les_fichiers_de_configs_sont_valides(monkeypatch, tmp_path, name):
-    path = CONFIGS_DIR / f"{name}.yaml"
-    if not path.exists():
-        pytest.skip(f"pas de configs/{name}.yaml")
-    run_dir = run_main(monkeypatch, tmp_path, "--config", str(path), "--epochs", "1")[0]
-    assert read_run_config(run_dir)["model"] == name
+CONFIG_FILES = [path for path in sorted(CONFIGS_DIR.glob("*.yaml")) if path.read_text().strip()]
+
+
+@pytest.mark.parametrize("path", CONFIG_FILES, ids=lambda path: path.name)
+def test_les_fichiers_de_configs_sont_valides(monkeypatch, tmp_path, tiny_bert_dir, path):
+    settings = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert settings["model"] in MODELS
+
+    # pas de gros fichiers dans les tests : vecteurs de mots au hasard au lieu de GloVe,
+    # et le BERT minuscule de conftest.py au lieu de bert-base-uncased
+    model_args = settings.get("model_args") or {}
+    if "glove_path" in model_args:
+        model_args["glove_path"] = None
+    if "bert_name" in model_args:
+        model_args["bert_name"] = str(tiny_bert_dir)
+    light = tmp_path / path.name
+    light.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    run_dir = run_main(monkeypatch, tmp_path / "runs", "--config", str(light), "--epochs", "1")[0]
+    config = read_run_config(run_dir)
+    assert config["model"] == settings["model"]
+    assert config["model_args"] == model_args
 
 
 # --- régularisation : --weight-decay -------------------------------------------------------

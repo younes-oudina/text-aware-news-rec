@@ -9,7 +9,7 @@ Text-aware news recommendation for articles with few or no clicks, on MIND-small
 text-aware-news-rec/
 ├── configs/        # one YAML per model
 ├── data/           # MIND-small
-├── scripts/        # data download, title embeddings
+├── scripts/        # downloads: MIND, GloVe
 ├── src/newsrec/    # preprocessing, models, training, evaluation, metrics
 ├── tests/
 ├── notebooks/      # EDA, analysis of the results
@@ -25,6 +25,7 @@ Requirement: [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/younes-oudina/text-aware-news-rec.git && cd text-aware-news-rec
 uv sync                         # creates .venv and installs the dependencies
 bash scripts/download_data.sh   # downloads MIND-small into data/
+bash scripts/download_glove.sh  # GloVe word vectors into data/glove/ (for the Fastformer)
 uv run prepare-data             # preprocessing: train / valid / test + summary
 ```
 
@@ -54,20 +55,22 @@ uv run prepare-data --max-history 100 --sample-frac 0.1
 
 ## Training
 
-`uv run train` loads the data, trains the model (`fit`, in `src/newsrec/train.py`) keeping the best epoch on valid, then prints the metrics on valid ([AUC, MRR, nDCG explained](src/newsrec/metrics.md), in French), overall and by popularity group of the articles. A progress bar for each epoch shows the loss and the valid AUC.
+`uv run train` loads the data, trains the model (`fit`, in `src/newsrec/train.py`) keeping the best epoch on valid, then prints the metrics on valid ([AUC, MRR, nDCG explained](src/newsrec/metrics.md)), overall and by popularity group of the articles. A progress bar for each epoch shows the loss and the valid AUC.
 
 ```bash
 uv run train --model subcategory --epochs 3 --lr 1e-2   # subcategory model
 uv run train --model popularity                         # baseline: nothing to train
 uv run train --sample-frac 0.1 --epochs 1               # quick test on 10% of the data
 uv run train --config configs/subcategory.yaml          # settings read from a file
+uv run train --config configs/fastformer.yaml           # Fastformer with GloVe
+uv run train --config configs/fastformer_bert.yaml      # Fastformer with BERT for the titles (GPU advised)
 uv run train --device cpu                               # force the CPU (default: auto = GPU if there is one)
 uv run train --help                                     # all options
 ```
 
 **GPU**: `uv sync` installs the CPU version of PyTorch (`[tool.uv.sources]` in `pyproject.toml`). On a machine with an NVIDIA GPU, remove the `torch = …` line of `[tool.uv.sources]`, then run `uv sync` again: PyPI's PyTorch for Linux includes CUDA, and `--device auto` then uses the GPU.
 
-**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
+**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_bert.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
 
 `--test` also evaluates on the test set: do it only once, at the end, with the settings chosen on valid.
 
@@ -94,9 +97,11 @@ from newsrec.train import load_model
 model = load_model("results/subcategory_20261225-145519", data, news_index)
 ```
 
-**Notebook**: `notebooks/03_training.ipynb` runs the same loop step by step and compares the models on valid (without saving anything).
+**Notebook**: `notebooks/03_training.ipynb` runs the same loop step by step, compares the models on valid and saves each one in `results/`; it also runs on Google Colab (link in its first cell), where the runs go to Google Drive.
 
 **Models**: the code is in `src/newsrec/models/` (one file per model); trained models are in `results/<model>_<date>/model.pt`. To add one: write it in `src/newsrec/models/<name>.py`, export it in `models/__init__.py`, add it to `MODELS` and `build_model` in `train.py`, and write its settings in `configs/<name>.yaml`. It then shows up in notebook 03 and is checked by the tests common to all models (`tests/test_train.py`).
+
+**Fastformer** (Wu et al., 2021, [arXiv:2108.09084](https://arxiv.org/abs/2108.09084)): each title is encoded by GloVe + a Fastformer, or by BERT with `title_encoder: bert`; the user by a Fastformer over the clicked titles; score = dot product (`src/newsrec/models/fastformer.py`).
 
 ## Usage
 
