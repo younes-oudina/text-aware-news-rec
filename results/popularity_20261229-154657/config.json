@@ -1,0 +1,12 @@
+{
+  "model": "popularity",
+  "epochs": 10,
+  "batch_size": 128,
+  "lr": null,
+  "n_negatives": 4,
+  "seed": 0,
+  "device": "cuda",
+  "model_args": {},
+  "date": "2026-12-29T15:46:57",
+  "source": "notebooks/03_training.ipynb"
+}
