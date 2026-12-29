@@ -14,7 +14,8 @@ if [ -f "$GLOVE_DIR/$FILE" ]; then
 fi
 
 zip="$GLOVE_DIR/glove.6B.zip"
-curl -fL -o "$zip" "$URL"                       # 822 Mo : les vecteurs en 50, 100, 200 et 300 dimensions
+# 822 Mo : les vecteurs en 50, 100, 200 et 300 dimensions ; coupure réseau : jusqu'à 5 nouveaux essais
+curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors -o "$zip" "$URL"
 python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract('$FILE', sys.argv[2])" "$zip" "$GLOVE_DIR"
 rm "$zip"
 echo "écrit : $GLOVE_DIR/$FILE"

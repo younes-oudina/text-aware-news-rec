@@ -12,7 +12,8 @@ for split in train dev; do
     continue
   fi
   zip="$DATA_DIR/MINDsmall_$split.zip"
-  curl -fL -o "$zip" "$BASE/MINDsmall_$split.zip"
+  # coupure réseau (ex. « HTTP/2 stream was not closed cleanly ») : jusqu'à 5 nouveaux essais, en HTTP/1.1
+  curl -fL --http1.1 --retry 5 --retry-delay 3 --retry-all-errors -o "$zip" "$BASE/MINDsmall_$split.zip"
   python3 -m zipfile -e "$zip" "$DATA_DIR/$split/"
   rm "$zip"
 done
