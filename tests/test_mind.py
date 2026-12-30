@@ -7,13 +7,13 @@ import pandas as pd
 import pytest
 
 from conftest import write_tiny_mind
-from newsrec.data.mind import (DEFAULT_DATA_DIR, MIND_DIRS, DataConfig, load_mind, read_behaviors,
-                               read_behaviors_by_chunk, read_news)
+from newsrec.data.mind import (DATA_DIR, DEFAULT_DATA_DIR, MIND_DIRS, DataConfig, load_mind,
+                               read_behaviors, read_behaviors_by_chunk, read_news)
 
 
 def test_mind_dirs_small_par_defaut_et_large_en_option():
-    assert MIND_DIRS["small"] == DEFAULT_DATA_DIR == DataConfig().data_dir
-    assert MIND_DIRS["large"] == DEFAULT_DATA_DIR / "large"
+    assert MIND_DIRS["small"] == DATA_DIR / "small" == DEFAULT_DATA_DIR == DataConfig().data_dir
+    assert MIND_DIRS["large"] == DATA_DIR / "large"
 
 
 # --- read_behaviors -----------------------------------------------------------------------

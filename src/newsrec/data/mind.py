@@ -2,9 +2,9 @@
 
 Les fichiers bruts de data/ ne sont jamais modifiés : tout se fait en mémoire.
 
-    train/behaviors.tsv, 9 – 13 novembre  ->  train
-    train/behaviors.tsv, 14 novembre      ->  valid  (suivi pendant l'entraînement)
-    dev/behaviors.tsv,   15 novembre      ->  test   (évalué une seule fois, à la fin)
+    data/small/train/behaviors.tsv, 9 – 13 novembre  ->  train
+    data/small/train/behaviors.tsv, 14 novembre      ->  valid  (suivi pendant l'entraînement)
+    data/small/dev/behaviors.tsv,   15 novembre      ->  test   (évalué une seule fois, à la fin)
 
 En option, MIND-large (MIND entier, dans data/large/) : le même découpage, plus le test officiel
 test/behaviors.tsv (16 – 22 novembre), sans étiquettes, noté seulement par Codabench (voir predict.py).
@@ -30,9 +30,10 @@ from typing import NamedTuple
 
 import pandas as pd
 
-DEFAULT_DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+DATA_DIR = Path(__file__).resolve().parents[3] / "data"      # le data/ du projet : MIND et GloVe
 # MIND-small par défaut ; MIND-large en option (bash scripts/download_data.sh large)
-MIND_DIRS = {"small": DEFAULT_DATA_DIR, "large": DEFAULT_DATA_DIR / "large"}
+MIND_DIRS = {"small": DATA_DIR / "small", "large": DATA_DIR / "large"}
+DEFAULT_DATA_DIR = MIND_DIRS["small"]
 TRAIN_DAYS = range(9, 15)  # jours de novembre 2019 couverts par train/behaviors.tsv
 
 NEWS_COLUMNS = ["news_id", "category", "subcategory", "title", "abstract", "url",

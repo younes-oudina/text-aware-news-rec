@@ -8,7 +8,7 @@ Text-aware news recommendation for articles with few or no clicks, on MIND-small
 ```
 text-aware-news-rec/
 ├── configs/        # one YAML per model
-├── data/           # MIND-small (MIND-large as an option, in data/large/)
+├── data/           # small/: MIND-small, large/: MIND-large (optional), glove/
 ├── scripts/        # downloads: MIND, GloVe
 ├── src/newsrec/    # preprocessing, models, training, evaluation, metrics
 ├── tests/
@@ -24,7 +24,7 @@ Requirement: [uv](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/younes-oudina/text-aware-news-rec.git && cd text-aware-news-rec
 uv sync                         # creates .venv and installs the dependencies
-bash scripts/download_data.sh   # downloads MIND-small into data/
+bash scripts/download_data.sh   # downloads MIND-small into data/small/
 bash scripts/download_data.sh large   # optional: MIND-large (the whole MIND) into data/large/
 bash scripts/download_glove.sh  # GloVe word vectors into data/glove/ (for the Fastformer)
 uv run prepare-data             # preprocessing: train / valid / test + summary
@@ -36,16 +36,16 @@ Preprocessing happens in memory, at load time: the files in `data/` are never mo
 
 | Set | Source | Period | Role |
 |---|---|---|---|
-| train | `data/train/` | Nov 9 – 13, 2019 | training |
-| valid | `data/train/` | Nov 14, 2019 | monitoring during training |
-| test | `data/dev/` | Nov 15, 2019 | final evaluation, only once |
+| train | `data/small/train/` | Nov 9 – 13, 2019 | training |
+| valid | `data/small/train/` | Nov 14, 2019 | monitoring during training |
+| test | `data/small/dev/` | Nov 15, 2019 | final evaluation, only once |
 
 Settings (`DataConfig` in `src/newsrec/data/mind.py`, or command options):
 
 | Option | Default | Effect |
 |---|---|---|
 | `--max-history` | `50` | most recent clicks kept in the history (`none` = all) |
-| `--valid-day` | `14` | day of November taken from `data/train/` for validation (`none` = no validation) |
+| `--valid-day` | `14` | day of November taken from `data/small/train/` for validation (`none` = no validation) |
 | `--drop-empty-history` | off | removes impressions with an empty history from the train set |
 | `--sample-frac` | `1.0` | fraction of the impressions kept, for quick tests |
 | `--seed` | `0` | seed of the subsampling |

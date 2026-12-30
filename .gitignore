@@ -19,9 +19,16 @@ htmlcov/
 # Jupyter
 .ipynb_checkpoints/
 
-# Données MIND (racine uniquement, pas src/newsrec/data/)
+# Données MIND et GloVe (racine uniquement, pas src/newsrec/data/) : seuls les dossiers
+# data/small/ et data/large/ sont suivis (par un .gitkeep vide), pas leur contenu
 /data/*
 !/data/README.md
+!/data/small/
+!/data/large/
+/data/small/*
+/data/large/*
+!/data/small/.gitkeep
+!/data/large/.gitkeep
 
 # Embeddings, checkpoints, logs d'entraînement
 *.npy

@@ -38,11 +38,11 @@ import pandas as pd
 import torch
 from torch import nn
 
-from newsrec.data.mind import DEFAULT_DATA_DIR
+from newsrec.data.mind import DATA_DIR
 from newsrec.data.text import (build_vocab, encode_categories, encode_titles, encode_titles_bert,
                                load_glove)
 
-PROJECT_DIR = DEFAULT_DATA_DIR.parent   # un glove_path relatif part du dossier du projet
+PROJECT_DIR = DATA_DIR.parent   # un glove_path relatif part du dossier du projet
 GLOVE_TITLE_LENGTH = 20                 # mots par titre : 99 % des titres en ont au plus 20
 BERT_TITLE_LENGTH = 32                  # tokens BERT, [CLS] et [SEP] compris : 99 % des titres en ont au plus 29
 GLOVE_ABSTRACT_LENGTH = 50              # mots par abstract : 70 % des abstracts en ont au plus 50

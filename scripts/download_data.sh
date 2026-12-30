@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Télécharge MIND depuis le miroir Hugging Face :
-#   bash scripts/download_data.sh          MIND-small (train + dev) dans data/   (par défaut)
+#   bash scripts/download_data.sh          MIND-small (train + dev) dans data/small/   (par défaut)
 #   bash scripts/download_data.sh large    MIND-large (train + dev + test officiel) dans data/large/
 set -euo pipefail
 
@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SIZE="${1:-small}"
 
 case "$SIZE" in
-  small) DATA_DIR="$ROOT/data";       NAME=MINDsmall; SPLITS="train dev" ;;
+  small) DATA_DIR="$ROOT/data/small"; NAME=MINDsmall; SPLITS="train dev" ;;
   large) DATA_DIR="$ROOT/data/large"; NAME=MINDlarge; SPLITS="train dev test" ;;   # 1,2 Go de zips
   *) echo "usage : bash scripts/download_data.sh [small|large]" >&2; exit 1 ;;
 esac
