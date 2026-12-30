@@ -5,8 +5,9 @@ __pycache__/
 build/
 dist/
 
-# Environnement uv
+# Environnement uv (.venv-gpu : celui du cluster, avec PyTorch CUDA)
 .venv/
+.venv-gpu/
 .env
 
 # Outils
@@ -35,10 +36,14 @@ htmlcov/
 *.npz
 *.pt
 *.ckpt
-prediction.zip   # prédictions pour Codabench (MIND-large), environ 100 Mo
+# prédictions pour Codabench (MIND-large), environ 100 Mo ; pas de commentaire en fin de ligne :
+# git le lirait comme une partie du nom
+prediction.zip
 checkpoints/
 runs/
 wandb/
+# logs des jobs SLURM (scripts/train.sbatch)
+slurm-*.out
 
 # LaTeX (fichiers de compilation)
 report/*.aux

@@ -26,6 +26,15 @@ def tiny_bert_dir(tmp_path_factory):
     return folder
 
 
+@pytest.fixture(autouse=True)
+def tiny_minilm(tiny_bert_dir):
+    """Dans tous les tests, le modèle fastformer_minilm charge le BERT minuscule au lieu de MiniLM
+    (130 Mo à télécharger). Un MonkeyPatch à part : monkeypatch.undo() dans un test ne l'enlève pas."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("newsrec.train.MINILM_NAME", str(tiny_bert_dir))
+        yield
+
+
 # Un tout petit MIND-large : 7 articles, le train (13 et 14 novembre), le dev (15 novembre)
 # et le test officiel (16 – 18 novembre), sans étiquettes, avec N7 qui n'apparaît que là.
 TINY_NEWS = {

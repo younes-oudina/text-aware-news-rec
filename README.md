@@ -9,7 +9,7 @@ Text-aware news recommendation for articles with few or no clicks, on MIND-small
 text-aware-news-rec/
 ├── configs/        # one YAML per model
 ├── data/           # small/: MIND-small, large/: MIND-large (optional), glove/
-├── scripts/        # downloads: MIND, GloVe
+├── scripts/        # downloads: MIND, GloVe; train.sbatch: training on a SLURM cluster
 ├── src/newsrec/    # preprocessing, models, training, evaluation, metrics
 ├── tests/
 ├── notebooks/      # EDA, analysis of the results
@@ -64,16 +64,22 @@ uv run train --model popularity                         # baseline: nothing to t
 uv run train --sample-frac 0.1 --epochs 1               # quick test on 10% of the data
 uv run train --config configs/subcategory.yaml          # settings read from a file
 uv run train --config configs/fastformer.yaml           # Fastformer with GloVe
-uv run train --config configs/fastformer_bert.yaml      # Fastformer with BERT for the titles (GPU advised)
+uv run train --config configs/fastformer_minilm_frozen.yaml   # Fastformer with MiniLM-L12 (a small BERT), frozen, for the titles
+uv run train --config configs/fastformer_minilm.yaml    # then its last 2 layers tuned, from the frozen run's weights (GPU advised)
+uv run train --config configs/fastformer_minilm_multi_view.yaml   # MiniLM with the abstract and the category too
 uv run train --device cpu                               # force the CPU (default: auto = GPU if there is one)
 uv run train --help                                     # all options
 ```
 
 **GPU**: `uv sync` installs the CPU version of PyTorch (`[tool.uv.sources]` in `pyproject.toml`). On a machine with an NVIDIA GPU, remove the `torch = …` line of `[tool.uv.sources]`, then run `uv sync` again: PyPI's PyTorch for Linux includes CUDA, and `--device auto` then uses the GPU.
 
-**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_bert.yaml`, `fastformer_multi_view.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
+**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_multi_view.yaml`, `fastformer_minilm_frozen.yaml`, `fastformer_minilm.yaml`, `fastformer_minilm_multi_view.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
 
 **Early stopping**: `--patience 2` (also `patience:` in the YAML files) stops after 2 epochs in a row without a better valid AUC; the best epoch is kept.
+
+**Starting from a run**: `--init-from <run folder or model>` starts from the weights of a run (for a model: its last finished run), e.g. `init_from: fastformer_minilm_frozen` in `fastformer_minilm.yaml`; `--bert-lr 2e-5` gives BERT its own learning rate, the rest keeps `--lr`.
+
+**SLURM cluster**: `scripts/train.sbatch` trains on a GPU, then evaluates on the test set (`--test`). Once, on the login node: `bash scripts/train.sbatch --setup` (a `.venv-gpu` with the CUDA build of PyTorch, and MiniLM). Then, from the project folder: `sbatch scripts/train.sbatch --config configs/fastformer_minilm_frozen.yaml`, and once it has finished, `sbatch scripts/train.sbatch --config configs/fastformer_minilm.yaml`. The job's log goes to `slurm-newsrec-<job id>.out`.
 
 `--test` also evaluates on the test set: do it only once, at the end, with the settings chosen on valid.
 
@@ -119,7 +125,7 @@ uv run predict fastformer                                    # prediction.zip in
 
 **Models**: the code is in `src/newsrec/models/` (one file per model); trained models are in `results/<model>_<date>/model.pt`. To add one: write it in `src/newsrec/models/<name>.py`, export it in `models/__init__.py`, add it to `MODELS` and `build_model` in `train.py`, and write its settings in `configs/<name>.yaml`. It then shows up in notebook 03 and is checked by the tests common to all models (`tests/test_train.py`).
 
-**Fastformer** (Wu et al., 2021, [arXiv:2108.09084](https://arxiv.org/abs/2108.09084)): each title is encoded by GloVe + a Fastformer, or by BERT with `title_encoder: bert`; the user by a Fastformer over the clicked titles; score = dot product (`src/newsrec/models/fastformer.py`). With `multi_view: true`, or the model `fastformer_multi_view`, the title and the abstract (GloVe or BERT) and the category (`use_category`) each have their own encoder, fused by attention, as in NAML (Wu et al., 2019, [arXiv:1907.05576](https://arxiv.org/abs/1907.05576)).
+**Fastformer** (Wu et al., 2021, [arXiv:2108.09084](https://arxiv.org/abs/2108.09084)): each title is encoded by GloVe + a Fastformer, or by a BERT-type model with `title_encoder: bert` (the model `fastformer_minilm`: MiniLM-L12, set by `bert_name`; with `bert_cache: true`, the output of its frozen layers is computed once for all articles); the user by a Fastformer over the clicked titles; score = dot product (`src/newsrec/models/fastformer.py`). With `multi_view: true`, or the models `fastformer_multi_view` and `fastformer_minilm_multi_view`, the title and the abstract (GloVe or BERT) and the category (`use_category`) each have their own encoder, fused by attention, as in NAML (Wu et al., 2019, [arXiv:1907.05576](https://arxiv.org/abs/1907.05576)).
 
 ## Usage
 

@@ -14,6 +14,10 @@ Wu et al. (2021), *Fastformer: Additive Attention Can Be All You Need*, arXiv:21
                   +------------- produit scalaire -------------+  -> score
 
 Avec title_encoder="bert", BERT + pooling remplace « GloVe + Fastformer titre » (L tokens -> 256).
+Le modèle fastformer_minilm, c'est title_encoder="bert" avec MiniLM-L12 (MINILM_NAME), un petit BERT ;
+fastformer_minilm_frozen, le même avec MiniLM figé ; fastformer_minilm_multi_view, avec multi_view=True.
+Avec bert_cache=True, la sortie des couches figées de BERT est calculée une seule fois pour tous les
+articles (le cache) : à chaque batch, seules les couches ajustées sont recalculées.
 
 Avec multi_view=True (le modèle fastformer_multi_view), chaque article est vu par plusieurs vues,
 comme dans NAML (Wu et al., 2019, *Neural News Recommendation with Attentive Multi-View Learning*, IJCAI) :
@@ -25,8 +29,10 @@ comme dans NAML (Wu et al., 2019, *Neural News Recommendation with Attentive Mul
     h_n = α_titre r_titre + α_abs r_abs + α_cat r_cat, avec des poids α calculés pour chaque article.
 
     uv run train --config configs/fastformer.yaml          # GloVe (scripts/download_glove.sh)
-    uv run train --config configs/fastformer_bert.yaml     # BERT (un GPU est conseillé)
+    uv run train --config configs/fastformer_minilm_frozen.yaml   # MiniLM-L12 figé (1re étape)
+    uv run train --config configs/fastformer_minilm.yaml   # ses 2 dernières couches ajustées (2e étape, GPU)
     uv run train --config configs/fastformer_multi_view.yaml   # titre + abstract + catégorie
+    uv run train --config configs/fastformer_minilm_multi_view.yaml   # les mêmes vues, avec MiniLM
 
     model = build_fastformer(data.news, news_index, glove_path="data/glove/glove.6B.300d.txt")
     scores = model(history, history_mask, candidates)        # (B, C), comme les autres modèles
@@ -37,6 +43,7 @@ from __future__ import annotations
 import pandas as pd
 import torch
 from torch import nn
+from tqdm.auto import tqdm
 
 from newsrec.data.mind import DATA_DIR
 from newsrec.data.text import (build_vocab, encode_categories, encode_titles, encode_titles_bert,
@@ -47,6 +54,8 @@ GLOVE_TITLE_LENGTH = 20                 # mots par titre : 99 % des titres en on
 BERT_TITLE_LENGTH = 32                  # tokens BERT, [CLS] et [SEP] compris : 99 % des titres en ont au plus 29
 GLOVE_ABSTRACT_LENGTH = 50              # mots par abstract : 70 % des abstracts en ont au plus 50
 BERT_ABSTRACT_LENGTH = 64               # tokens BERT par abstract : 68 % des abstracts en ont au plus 64
+MINILM_NAME = "sentence-transformers/all-MiniLM-L12-v2"   # MiniLM-L12 : 12 couches de 384, 33 M de paramètres
+CACHE_BATCH_SIZE = 512                  # titres passés ensemble dans BERT pour remplir le cache
 
 
 def masked_softmax(scores: torch.Tensor, mask: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -229,6 +238,7 @@ class BertTitleEncoder(nn.Module):
         self.bert = bert
         self.dim = dim
         self.pad_id = pad_id
+        self.n_frozen = len(layers) - trainable_layers    # les n_frozen premières couches restent figées
         self.proj = nn.Linear(bert.config.hidden_size, dim)   # 768 -> 256 pour bert-base
         self.pooling = AttentionPooling(dim)
 
@@ -239,8 +249,9 @@ class BertTitleEncoder(nn.Module):
             for p in layer.parameters():
                 p.requires_grad = True
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, frozen: torch.Tensor | None = None) -> torch.Tensor:
         # tokens : (…, L), les numéros des tokens BERT (encode_titles_bert)
+        # frozen : (…, L, H), la sortie des couches figées déjà calculée (le cache), ou None
         shape = tokens.shape
         flat = tokens.reshape(-1, shape[-1])         # (M, L)
         mask = flat != self.pad_id                   # (M, L) : True pour un vrai token
@@ -249,11 +260,46 @@ class BertTitleEncoder(nn.Module):
         # BERT ne voit que les vrais titres ; un titre vide garde le vecteur nul
         vectors = torch.zeros(len(flat), self.dim, device=flat.device)   # (M, dim)
         if has_tokens.any():
-            states = self.bert(input_ids=flat[has_tokens],
-                               attention_mask=mask[has_tokens].long()).last_hidden_state   # (M', L, 768)
+            if frozen is None:                       # tout BERT, des tokens jusqu'à la dernière couche
+                states = self.bert(input_ids=flat[has_tokens],
+                                   attention_mask=mask[has_tokens].long()).last_hidden_state   # (M', L, H)
+            else:                                    # seulement les couches ajustées, depuis le cache
+                frozen = frozen.reshape(-1, *frozen.shape[-2:])[has_tokens].float()          # (M', L, H)
+                states = self.run_layers(frozen, mask[has_tokens], self.bert.encoder.layer[self.n_frozen:])
             x = self.proj(states)                                         # (M', L, dim)
             vectors[has_tokens] = self.pooling(x, mask[has_tokens])       # (M', dim)
         return vectors.reshape(*shape[:-1], -1)      # (…, dim)
+
+    def run_layers(self, states: torch.Tensor, mask: torch.Tensor, layers) -> torch.Tensor:
+        """Passe les états (M, L, H) dans des couches de BERT ; mask (M, L) : True pour un vrai token."""
+        from transformers.masking_utils import create_bidirectional_mask   # comme dans BertModel
+
+        attention_mask = create_bidirectional_mask(config=self.bert.config, inputs_embeds=states,
+                                                   attention_mask=mask)
+        for layer in layers:
+            states = layer(states, attention_mask)   # (M, L, H)
+        return states
+
+    @torch.no_grad()
+    def frozen_states(self, tokens: torch.Tensor) -> torch.Tensor:
+        """La sortie des couches figées (embeddings compris), sans dropout, pour chaque titre :
+        (N, L) -> (N, L, H) en float16 ; un titre vide reste à zéro. C'est le cache, calculé une fois."""
+        was_training = self.bert.training
+        self.bert.eval()                             # pas de dropout dans le cache
+
+        mask = tokens != self.pad_id                 # (N, L)
+        rows = mask.any(dim=1).nonzero().flatten()   # les titres non vides
+        states = torch.zeros(*tokens.shape, self.bert.config.hidden_size, dtype=torch.float16,
+                             device=tokens.device)   # (N, L, H) : 1,6 Go pour MIND-small (65 239 × 32 × 384)
+        for start in tqdm(range(0, len(rows), CACHE_BATCH_SIZE), desc="BERT cache", unit="batch",
+                          mininterval=0.5, leave=False):
+            part = rows[start:start + CACHE_BATCH_SIZE]
+            x = self.bert.embeddings(input_ids=tokens[part])                       # (b, L, H)
+            x = self.run_layers(x, mask[part], self.bert.encoder.layer[:self.n_frozen])
+            states[part] = x.half()
+
+        self.bert.train(was_training)
+        return states
 
 
 class UserEncoder(nn.Module):
@@ -278,18 +324,29 @@ class FastformerModel(nn.Module):
     """
 
     def __init__(self, news_words: torch.Tensor, news_encoder: nn.Module, dim: int = 256,
-                 n_heads: int = 16):
+                 n_heads: int = 16, bert_cache: bool = False):
         super().__init__()
         self.register_buffer("news_words", news_words)   # suit le modèle sur le CPU ou le GPU
         self.news_encoder = news_encoder
         self.user_encoder = UserEncoder(dim, n_heads)
+
+        # bert_cache (avec BertTitleEncoder) : la sortie des couches figées de BERT pour chaque article,
+        # calculée au premier appel ; pas dans model.pt (persistent=False), on la recalcule au chargement
+        self.bert_cache = bert_cache
+        self.register_buffer("news_states", None, persistent=False)
 
     def news_vectors(self, ids: torch.Tensor) -> torch.Tensor:
         # ids : (…) numéros d'articles  ->  (…, dim)
         # Chaque article n'est encodé qu'une fois : dans un batch, seuls 36 % des numéros sont
         # différents (le padding 0 et les articles qui reviennent), d'où un calcul 3 fois plus court.
         unique, inverse = torch.unique(ids, return_inverse=True)   # unique[inverse] = ids
-        vectors = self.news_encoder(self.news_words[unique])      # (nombre d'articles différents, dim)
+        words = self.news_words[unique]                            # (U, L) : U articles différents
+        if self.bert_cache:
+            if self.news_states is None:                           # au premier appel : le cache
+                self.news_states = self.news_encoder.frozen_states(self.news_words)   # (n_articles + 1, L, H)
+            vectors = self.news_encoder(words, self.news_states[unique])          # (U, dim)
+        else:
+            vectors = self.news_encoder(words)                     # (U, dim)
         return vectors[inverse]                                    # (…, dim) : chacun à sa place
 
     def user(self, history: torch.Tensor, history_mask: torch.Tensor) -> torch.Tensor:
@@ -310,7 +367,7 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
                      word_dim: int = 300, dim: int = 256, n_heads: int = 16, dropout: float = 0.2,
                      multi_view: bool = False, abstract_length: int | None = None,
                      use_category: bool = True, category_dim: int = 100,
-                     seed: int = 0) -> FastformerModel:
+                     bert_cache: bool = False, seed: int = 0) -> FastformerModel:
     """Prépare les titres et l'encodeur des articles, puis crée le modèle.
 
     title_encoder = "glove" (le schéma) : GloVe + Fastformer titre, title_length mots par titre
@@ -319,7 +376,11 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
     par titre (32 par défaut), ses bert_trainable_layers dernières couches ajustées.
     multi_view = True : titre + abstract (abstract_length mots, 50 par défaut, ou tokens BERT, 64),
     plus la catégorie si use_category, comme NAML ; avec BERT, les deux textes passent par le même BERT.
+    bert_cache = True (BERT, sans multi_view) : la sortie des couches figées est calculée une seule fois.
     """
+    if bert_cache and (title_encoder != "bert" or multi_view):
+        raise ValueError("bert_cache ne marche qu'avec title_encoder='bert', sans multi_view")
+
     if title_encoder == "glove":
         # 1. les mots de chaque titre (et de chaque abstract en multi-vues)
         texts = news["title"]
@@ -359,7 +420,7 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
         bert = AutoModel.from_pretrained(bert_name, add_pooling_layer=False)
         news_encoder = BertTitleEncoder(bert, dim, bert_trainable_layers, tokenizer.pad_token_id)
         if not multi_view:
-            return FastformerModel(title_words, news_encoder, dim, n_heads)
+            return FastformerModel(title_words, news_encoder, dim, n_heads, bert_cache)
 
         # 3. multi-vues : l'abstract, avec son pooling mais le même BERT
         abstract_words = encode_titles_bert(news, news_index, tokenizer,

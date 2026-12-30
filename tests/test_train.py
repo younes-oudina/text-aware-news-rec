@@ -4,6 +4,7 @@ Pas besoin des données MIND : des impressions fabriquées où N1 est toujours c
 modèle minuscule qui apprend un score par article.
 """
 
+import copy
 import json
 import math
 import sys
@@ -24,9 +25,10 @@ from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
-from newsrec.models.fastformer import MultiViewEncoder
+from newsrec.models.fastformer import MINILM_NAME, BertTitleEncoder, MultiViewEncoder
 from newsrec.train import (CONFIGS_DIR, MODELS, build_model, evaluate_run, find_run, fit, load_model,
-                           main, read_config, run_test, save_run, softmax_loss, train_one_epoch)
+                           main, param_groups, read_config, run_test, save_run, softmax_loss,
+                           train_one_epoch)
 
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
 
@@ -673,6 +675,7 @@ def test_les_fichiers_de_configs_sont_valides(monkeypatch, tmp_path, tiny_bert_d
         model_args["glove_path"] = None
     if "bert_name" in model_args:
         model_args["bert_name"] = str(tiny_bert_dir)
+    settings.pop("init_from", None)          # pas de lancement précédent dans tmp_path (voir les tests d'init_from)
     light = tmp_path / path.name
     light.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
@@ -826,3 +829,159 @@ def test_build_model_fastformer_multi_view_active_les_vues():
     single = build_model("fastformer", make_data(), NEWS_INDEX)
     assert isinstance(multi_view.news_encoder, MultiViewEncoder)
     assert not isinstance(single.news_encoder, MultiViewEncoder)
+
+
+def test_build_model_fastformer_minilm_lit_les_titres_avec_minilm():
+    model = build_model("fastformer_minilm", make_data(), NEWS_INDEX, bert_trainable_layers=1,
+                        dim=8, n_heads=2)
+    encoder = model.news_encoder
+    assert isinstance(encoder, BertTitleEncoder)
+    assert encoder.bert.config.hidden_size == 16      # le BERT minuscule de conftest.py, à la place de MiniLM
+    assert encoder.proj.out_features == 8             # dim=8 est passé à build_fastformer
+    first_layer = [p.requires_grad for p in encoder.bert.encoder.layer[0].parameters()]
+    assert not any(first_layer)                       # 1 couche ajustée sur 2 : la première reste figée
+
+
+def test_build_model_fastformer_minilm_bert_name_le_remplace(tmp_path, tiny_bert_dir):
+    from transformers import AutoTokenizer, BertConfig, BertModel
+
+    # un autre BERT minuscule, de taille 8 au lieu de 16
+    other = tmp_path / "autre_bert"
+    tokenizer = AutoTokenizer.from_pretrained(tiny_bert_dir)
+    tokenizer.save_pretrained(other)
+    config = BertConfig(vocab_size=len(tokenizer), hidden_size=8, num_hidden_layers=1,
+                        num_attention_heads=2, intermediate_size=16, max_position_embeddings=64)
+    BertModel(config, add_pooling_layer=False).save_pretrained(other)
+
+    model = build_model("fastformer_minilm", make_data(), NEWS_INDEX, bert_name=str(other),
+                        bert_trainable_layers=1, dim=8, n_heads=2)
+    assert model.news_encoder.bert.config.hidden_size == 8
+
+
+def test_build_model_fastformer_minilm_multi_view_titre_et_abstract_par_minilm():
+    model = build_model("fastformer_minilm_multi_view", make_data(), NEWS_INDEX, title_length=6,
+                        abstract_length=7, dim=8, n_heads=2)
+    encoder = model.news_encoder
+    assert isinstance(encoder, MultiViewEncoder)
+    assert isinstance(encoder.title_encoder, BertTitleEncoder)
+    assert encoder.title_encoder.bert.config.hidden_size == 16          # le BERT minuscule, à la place de MiniLM
+    assert encoder.abstract_encoder.bert is encoder.title_encoder.bert   # un seul MiniLM pour les deux vues
+    assert encoder.use_category                                          # la vue catégorie, par défaut
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6 + 7 + 1)    # titre | abstract | catégorie
+
+
+def test_build_model_fastformer_minilm_frozen_minilm_fige_avec_cache():
+    model = build_model("fastformer_minilm_frozen", make_data(), NEWS_INDEX, dim=8, n_heads=2)
+    assert not any(p.requires_grad for p in model.news_encoder.bert.parameters())   # MiniLM figé
+    assert model.bert_cache
+    assert build_model("fastformer_minilm", make_data(), NEWS_INDEX, dim=8, n_heads=2).bert_cache
+
+
+def small_minilm():
+    torch.manual_seed(0)
+    return build_model("fastformer_minilm", make_data(), NEWS_INDEX, bert_trainable_layers=1,
+                       dim=8, n_heads=2)
+
+
+def test_param_groups_bert_a_part():
+    model = small_minilm()
+    groups = param_groups(model, lr=1e-3, bert_lr=2e-5)
+    bert_ids = {id(p) for p in model.news_encoder.bert.parameters()}
+    assert [g["lr"] for g in groups] == [2e-5, 1e-3]
+    assert {id(p) for p in groups[0]["params"]} == bert_ids                    # tout MiniLM
+    assert not any(id(p) in bert_ids for p in groups[1]["params"])           # le reste
+    assert len(groups[0]["params"]) + len(groups[1]["params"]) == len(list(model.parameters()))
+
+    single = param_groups(model, lr=1e-3)                                    # sans bert_lr : un seul pas
+    assert len(single) == 1 and single[0]["lr"] == 1e-3
+    with pytest.raises(ValueError, match="bert_lr"):
+        param_groups(SubcategoryModel(make_data().news, NEWS_INDEX), lr=1e-3, bert_lr=2e-5)
+
+
+def test_fit_bert_lr_nul_fige_minilm_mais_pas_le_reste():
+    model = small_minilm()
+    layer = model.news_encoder.bert.encoder.layer[1]         # la couche ajustée
+    layer_before = copy.deepcopy(layer.state_dict())
+    proj_before = model.news_encoder.proj.weight.detach().clone()
+
+    fit(model, make_data().train, None, NEWS_INDEX, epochs=1, batch_size=8, lr=0.1, bert_lr=0.0,
+        verbose=False)
+    for name, value in layer.state_dict().items():
+        assert torch.equal(value, layer_before[name])        # pas de 0 : MiniLM ne bouge pas
+    assert not torch.equal(model.news_encoder.proj.weight, proj_before)   # la projection, si
+
+
+def record_fit(monkeypatch, options=None):
+    """Remplace fit : note les poids du modèle au début (et ses options dans `options`), sans entraîner."""
+    starts = []
+
+    def fake_fit(model, *args, **kwargs):
+        starts.append({k: v.clone() for k, v in model.state_dict().items()})
+        if options is not None:
+            options.update(kwargs)
+        return pd.DataFrame({"loss": [1.0], "AUC": [0.5]}, index=pd.Index([1], name="epoch"))
+
+    monkeypatch.setattr("newsrec.train.fit", fake_fit)
+    return starts
+
+
+def test_main_bert_lr_dans_config_et_pour_fit(monkeypatch, tmp_path):
+    options = {}
+    record_fit(monkeypatch, options)
+    run_dir = run_main(monkeypatch, tmp_path, "--model", "fastformer_minilm", "--bert-lr", "2e-5")[0]
+    assert read_run_config(run_dir)["bert_lr"] == 2e-5
+    assert options["bert_lr"] == 2e-5                        # fit le reçoit
+
+
+def test_main_init_from_part_des_poids_du_dernier_lancement(monkeypatch, tmp_path):
+    frozen = run_main(monkeypatch, tmp_path, "--model", "fastformer_minilm_frozen", "--epochs", "1",
+                      "--batch-size", "8", "--lr", "0.1")[0]
+    starts = record_fit(monkeypatch)
+    runs = run_main(monkeypatch, tmp_path, "--model", "fastformer_minilm", "--epochs", "1",
+                    "--init-from", "fastformer_minilm_frozen")
+    run_dir = [run for run in runs if run != frozen][0]
+
+    # le dossier exact est gardé dans config.json, pour pouvoir refaire (et reprendre) le lancement
+    assert read_run_config(run_dir)["init_from"] == frozen.name
+    trained = torch.load(frozen / "model.pt")
+    assert starts[0].keys() == trained.keys()
+    for name, value in trained.items():
+        assert torch.equal(starts[0][name], value)          # le départ = les poids du lancement figé
+
+
+def test_main_init_from_un_dossier_precis(monkeypatch, tmp_path):
+    frozen = run_main(monkeypatch, tmp_path, "--model", "fastformer_minilm_frozen", "--epochs", "1",
+                      "--batch-size", "8")[0]
+    record_fit(monkeypatch)
+    runs = run_main(monkeypatch, tmp_path, "--model", "fastformer_minilm", "--init-from", str(frozen))
+    run_dir = [run for run in runs if run != frozen][0]
+    assert read_run_config(run_dir)["init_from"] == frozen.name
+
+
+def test_main_init_from_introuvable(monkeypatch, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path / "runs", "--model", "fastformer_minilm",
+                 "--init-from", "fastformer_minilm_frozen")
+    assert "--init-from" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()                  # rien n'a été lancé
+
+
+def test_main_sans_init_from(monkeypatch, tmp_path):
+    run_dir = run_main(monkeypatch, tmp_path, "--epochs", "1", "--batch-size", "8")[0]
+    assert read_run_config(run_dir)["init_from"] is None
+
+
+def test_fastformer_minilm_yaml_prend_minilm_l12():
+    assert MINILM_NAME == "sentence-transformers/all-MiniLM-L12-v2"
+    for name in ["fastformer_minilm_frozen", "fastformer_minilm", "fastformer_minilm_multi_view"]:
+        settings = yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
+        assert settings["model"] == name
+        assert settings["model_args"]["bert_name"] == MINILM_NAME
+
+    # les deux étapes : MiniLM figé, puis ses 2 dernières couches, en partant des poids figés
+    frozen = yaml.safe_load((CONFIGS_DIR / "fastformer_minilm_frozen.yaml").read_text(encoding="utf-8"))
+    tuned = yaml.safe_load((CONFIGS_DIR / "fastformer_minilm.yaml").read_text(encoding="utf-8"))
+    assert frozen["model_args"]["bert_trainable_layers"] == 0
+    assert tuned["model_args"]["bert_trainable_layers"] == 2
+    assert tuned["init_from"] == "fastformer_minilm_frozen"
+    assert tuned["bert_lr"] < tuned["lr"]

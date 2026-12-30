@@ -16,6 +16,7 @@ Ou avec les réglages d'un fichier de configs/ (une option tapée remplace celle
 
 Sur le GPU s'il y en a un (défaut : --device auto), ou en le forçant : --device cpu, --device cuda.
 Arrêt anticipé après 2 époques de suite sans meilleure AUC sur valid : --patience 2.
+Un pas plus petit pour BERT : --bert-lr 2e-5 ; partir des poids d'un lancement : --init-from <dossier ou modèle>.
 Sur MIND-small par défaut ; sur MIND-large en option (bash scripts/download_data.sh large) : --mind large.
 
 Reprendre un entraînement interrompu (il repart au début de l'époque coupée) :
@@ -58,9 +59,10 @@ from newsrec.data.sampling import TrainDataset
 from newsrec.device import get_device, model_device, to_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
-from newsrec.models import PopularityModel, SubcategoryModel, build_fastformer
+from newsrec.models import MINILM_NAME, PopularityModel, SubcategoryModel, build_fastformer
 
-MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view"]
+MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view", "fastformer_minilm_frozen",
+          "fastformer_minilm", "fastformer_minilm_multi_view"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
 
@@ -95,15 +97,34 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim
     return float(np.mean(losses))
 
 
+def param_groups(model: nn.Module, lr: float, bert_lr: float | None = None) -> list[dict]:
+    """Les poids et leur pas pour Adam : ceux de BERT à bert_lr, les autres à lr (bert_lr = None : tous à lr)."""
+    if bert_lr is None:
+        return [{"params": list(model.parameters()), "lr": lr}]
+
+    # les poids de BERT : ceux dont le nom contient le module bert, ex. news_encoder.bert.encoder.layer.11…
+    bert, others = [], []
+    for name, p in model.named_parameters():
+        if "bert" in name.split("."):
+            bert.append(p)
+        else:
+            others.append(p)
+    if len(bert) == 0:
+        raise ValueError("bert_lr : ce modèle n'a pas de BERT")
+    return [{"params": bert, "lr": bert_lr}, {"params": others, "lr": lr}]
+
+
 def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         news_index: dict[str, int], epochs: int = 3, batch_size: int = 128, lr: float = 1e-3,
         n_negatives: int = 4, history_length: int | None = None, weight_decay: float = 0.0,
         seed: int = 0, verbose: bool = True, checkpoint: str | Path | None = None,
-        patience: int | None = None) -> pd.DataFrame:
+        patience: int | None = None, bert_lr: float | None = None) -> pd.DataFrame:
     """Entraîne le modèle et revient à la meilleure époque sur valid (AUC) ; renvoie l'historique.
 
     patience : arrêt anticipé après patience époques de suite sans meilleure AUC sur valid
     (une égalité compte comme un progrès) ; None : toutes les époques.
+
+    bert_lr : le pas des poids de BERT (ex. 2e-5), le reste garde lr ; None : lr pour tout le modèle.
 
     checkpoint : fichier de reprise écrit après chaque époque ; s'il existe déjà, l'entraînement
     reprend après la dernière époque terminée, exactement comme s'il n'avait pas été coupé.
@@ -112,7 +133,7 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
 
     dataset = TrainDataset(train, news_index, n_negatives, history_length)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr,
+    optimizer = torch.optim.Adam(param_groups(model, lr, bert_lr), lr=lr,
                                  weight_decay=weight_decay)   # régularisation L2 : pénalise les grands poids
 
     rows = []
@@ -198,6 +219,16 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
         return build_fastformer(data.news, news_index, **model_args)
     if name == "fastformer_multi_view":   # titre + abstract + catégorie
         return build_fastformer(data.news, news_index, multi_view=True, **model_args)
+    if name == "fastformer_minilm_frozen":   # titres lus par MiniLM-L12 figé, sa sortie calculée une fois
+        model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, "bert_trainable_layers": 0,
+                      "bert_cache": True, **model_args}
+        return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_minilm":       # titres lus par MiniLM-L12 ; bert_name dans model_args le remplace
+        model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, "bert_cache": True, **model_args}
+        return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_minilm_multi_view":   # titre et abstract lus par MiniLM-L12, + catégorie
+        model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, **model_args}
+        return build_fastformer(data.news, news_index, multi_view=True, **model_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
 
 
@@ -256,6 +287,10 @@ def main():
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--bert-lr", type=float, default=None,
+                        help="le pas des couches ajustées de BERT, ex. 2e-5 (défaut : --lr pour tout le modèle)")
+    parser.add_argument("--init-from", metavar="RUN",
+                        help="part des poids d'un lancement : son dossier, ou un modèle (son dernier lancement)")
     parser.add_argument("--n-negatives", type=int, default=4)
     parser.add_argument("--patience", type=int, default=None,
                         help="arrêt anticipé : après N époques de suite sans meilleure AUC sur valid (défaut : aucun)")
@@ -302,6 +337,15 @@ def main():
                   if k not in ("results_dir", "no_save", "resume", "config")}
         config["model_args"] = model_args          # {} sans --config : les valeurs par défaut du modèle
         config["date"] = now.isoformat(timespec="seconds")
+        if args.init_from is not None:             # le lancement de départ, choisi maintenant et gardé
+            try:
+                init_run = find_run(args.init_from, args.results_dir)
+            except FileNotFoundError as error:
+                parser.error(f"--init-from : {error}")
+            if not (init_run / "model.pt").exists():
+                parser.error(f"--init-from : pas de model.pt dans {short(init_run)}")
+            # ex. fastformer_minilm_frozen_20270105-101010 : le nom du dossier s'il est dans results/
+            config["init_from"] = init_run.name if init_run.parent == args.results_dir else str(init_run)
         run_dir = None
         if not args.no_save:
             # créé dès le départ, pour pouvoir reprendre si l'entraînement est coupé
@@ -324,6 +368,10 @@ def main():
     print(f"device : {device}")
     torch.manual_seed(config["seed"])
     model = build_model(config["model"], data, news_index, **config.get("model_args", {}))
+    if config.get("init_from"):                    # les poids d'un lancement précédent, ex. MiniLM figé
+        init_run = find_run(config["init_from"], args.results_dir)
+        model.load_state_dict(torch.load(init_run / "model.pt", map_location="cpu"))
+        print(f"poids de départ : {short(init_run)}")
     model = model.to(device)
 
     # 3. l'entraînement (la popularité n'a rien à entraîner)
@@ -334,7 +382,8 @@ def main():
                           batch_size=config["batch_size"], lr=config["lr"],
                           n_negatives=config["n_negatives"],
                           weight_decay=config.get("weight_decay", 0.0), seed=config["seed"],
-                          checkpoint=checkpoint, patience=config.get("patience"))
+                          checkpoint=checkpoint, patience=config.get("patience"),
+                          bert_lr=config.get("bert_lr"))
         except KeyboardInterrupt:                  # Ctrl+C : on dit comment reprendre
             if run_dir is not None:
                 print(f"\ninterrompu ; pour reprendre : uv run train --resume {short(run_dir)}")

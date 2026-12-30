@@ -1,0 +1,25 @@
+# Fastformer avec MiniLM ajusté (2e étape) : uv run train --config configs/fastformer_minilm.yaml
+# Titres : MiniLM-L12 + pooling ; utilisateur : Fastformer user ; score = produit scalaire.
+# Part des poids du dernier lancement de fastformer_minilm_frozen (1re étape, à lancer avant), puis
+# ajuste les 2 dernières couches de MiniLM (11 et 12) ; les 10 premières restent figées, leur sortie
+# est calculée une seule fois (bert_cache) : à chaque batch, seules les 2 dernières sont recalculées.
+# MiniLM-L12 : 12 couches de taille 384, 33 M de paramètres. Un GPU est conseillé.
+model: fastformer_minilm
+init_from: fastformer_minilm_frozen   # son dernier lancement terminé (ou un dossier précis de results/)
+epochs: 5
+batch_size: 64      # plus petit qu'avec MiniLM figé : les 2 couches ajustées prennent de la mémoire
+lr: 0.0001          # projection, pooling et Fastformer user
+bert_lr: 0.00002    # les 2 couches de MiniLM : un plus petit pas, elles partent de poids déjà bons
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:         # réglages propres au modèle (arguments de build_fastformer, avec title_encoder="bert")
+  bert_name: sentence-transformers/all-MiniLM-L12-v2   # MiniLM-L12 de Hugging Face
+  bert_trainable_layers: 2       # les 2 dernières couches de MiniLM ajustées (0 = MiniLM figé)
+  bert_cache: true               # la sortie des 10 couches figées calculée une fois pour tous les articles
+  title_length: 32               # tokens par titre, [CLS] et [SEP] compris : 99 % en ont au plus 29
+  dim: 256                       # taille des vecteurs des titres et de l'utilisateur
+  n_heads: 16                    # têtes du Fastformer user

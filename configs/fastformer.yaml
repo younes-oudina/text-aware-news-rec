@@ -12,7 +12,7 @@ max_history: 50     # clics les plus récents gardés dans l'historique
 seed: 0
 device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
 model_args:         # réglages propres au modèle (arguments de build_fastformer)
-  title_encoder: glove                       # glove (le schéma) ou bert (voir fastformer_bert.yaml)
+  title_encoder: glove                       # glove (le schéma) ou bert (voir fastformer_minilm.yaml)
   glove_path: data/glove/glove.6B.300d.txt   # sans : des vecteurs de mots tirés au hasard
   title_length: 20                           # mots par titre : 99 % des titres en ont au plus 20
   dim: 256                                   # taille des vecteurs des titres et de l'utilisateur

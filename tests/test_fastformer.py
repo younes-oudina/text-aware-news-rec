@@ -450,6 +450,101 @@ def test_model_bert_apprend_avec_fit_sans_toucher_aux_couches_figees(tiny_bert_d
                for name, value in layers[1].state_dict().items())
 
 
+# --- bert_cache : la sortie des couches figées de BERT, calculée une fois -----------------
+
+TOKENS = torch.tensor([[2, 5, 6, 7, 3, 0],      # [CLS] dogs love parks [SEP]
+                       [0, 0, 0, 0, 0, 0],      # l'article de padding : titre vide
+                       [2, 8, 9, 3, 0, 0]])     # [CLS] cats sleep [SEP]
+
+
+def test_bert_title_encoder_couches_a_la_main_comme_bert(tiny_bert_dir):
+    encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM).eval()
+    tokens = TOKENS[[0, 2]]
+    mask = tokens != 0
+    with torch.no_grad():
+        expected = encoder.bert(input_ids=tokens, attention_mask=mask.long()).last_hidden_state
+        x = encoder.bert.embeddings(input_ids=tokens)
+        x = encoder.run_layers(x, mask, encoder.bert.encoder.layer)   # les 2 couches, une par une
+    assert torch.allclose(x, expected, atol=1e-6)
+
+
+def test_bert_title_encoder_frozen_states_couches_figees_en_float16(tiny_bert_dir):
+    encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM, trainable_layers=1)   # 1 couche figée sur 2
+    encoder.train()
+    states = encoder.frozen_states(TOKENS)
+    assert states.shape == (3, 6, 16)                     # (N, L, H) : H = 16 pour le BERT minuscule
+    assert states.dtype == torch.float16
+    assert torch.equal(states[1], torch.zeros(6, 16, dtype=torch.float16))   # titre vide : zéro
+    assert encoder.bert.training                          # le mode entraînement est remis
+
+    # la sortie de la couche 1, sans dropout (calculée ici en mode évaluation)
+    encoder.eval()
+    with torch.no_grad():
+        x = encoder.bert.embeddings(input_ids=TOKENS[[0, 2]])
+        x = encoder.run_layers(x, TOKENS[[0, 2]] != 0, encoder.bert.encoder.layer[:1])
+    assert torch.allclose(states[[0, 2]].float(), x, atol=1e-2)
+
+
+def test_bert_title_encoder_depuis_le_cache_comme_sans_cache(tiny_bert_dir):
+    for trainable in [0, 1, 2]:
+        encoder = BertTitleEncoder(tiny_bert(tiny_bert_dir), DIM, trainable_layers=trainable).eval()
+        layers = encoder.bert.encoder.layer
+        with torch.no_grad():
+            direct = encoder(TOKENS)                                  # tout BERT
+            cached = encoder(TOKENS, encoder.frozen_states(TOKENS))   # les couches ajustées seulement
+
+            # la sortie exacte des couches figées (float32) : sans l'écart du float16, le résultat est
+            # le même à 1e-6 près ; le BERT minuscule change peu à chaque couche, d'où ce test serré
+            x = encoder.bert.embeddings(input_ids=TOKENS[[0, 2]])
+            x = encoder.run_layers(x, TOKENS[[0, 2]] != 0, layers[:encoder.n_frozen])
+            exact = torch.zeros(3, 6, 16)
+            exact[[0, 2]] = x
+            from_exact = encoder(TOKENS, exact)
+        assert torch.allclose(from_exact, direct, atol=1e-6)
+        assert torch.allclose(cached, direct, atol=1e-2)          # le cache est en float16
+        assert torch.equal(cached[1], torch.zeros(DIM))           # titre vide : vecteur nul
+
+
+def test_model_bert_cache_memes_scores_que_sans_cache(tiny_bert_dir):
+    direct = bert_model(tiny_bert_dir, bert_trainable_layers=1).eval()
+    cached = bert_model(tiny_bert_dir, bert_trainable_layers=1, bert_cache=True).eval()
+    assert cached.news_states is None                     # calculé au premier appel seulement
+    with torch.no_grad():
+        expected = direct(*batch())
+        scores = cached(*batch())
+    assert torch.allclose(scores, expected, atol=1e-2)
+    assert cached.news_states.shape == (len(NEWS_INDEX) + 1, 6, 16)   # tous les articles, une fois
+
+    # le même cache ensuite, et il n'est pas dans model.pt (on le recalcule au chargement)
+    states = cached.news_states
+    with torch.no_grad():
+        cached(*batch())
+    assert cached.news_states is states
+    assert "news_states" not in cached.state_dict()
+
+
+def test_model_bert_cache_apprend_sans_toucher_aux_couches_figees(tiny_bert_dir):
+    model = bert_model(tiny_bert_dir, bert_trainable_layers=1, bert_cache=True)
+    layers = model.news_encoder.bert.encoder.layer
+    frozen_before = copy.deepcopy(layers[0].state_dict())
+    trained_before = copy.deepcopy(layers[1].state_dict())
+
+    history = fit(model, make_behaviors(32), None, NEWS_INDEX, epochs=5, batch_size=8, lr=1e-2,
+                  verbose=False)
+    assert history["loss"].iloc[-1] < history["loss"].iloc[0]
+    for name, value in layers[0].state_dict().items():
+        assert torch.equal(value, frozen_before[name])              # la couche figée n'a pas bougé
+    assert any(not torch.equal(value, trained_before[name])         # la dernière couche, si
+               for name, value in layers[1].state_dict().items())
+
+
+def test_bert_cache_seulement_avec_bert_sans_multi_view(tiny_bert_dir):
+    with pytest.raises(ValueError, match="bert_cache"):
+        build_fastformer(NEWS, NEWS_INDEX, dim=DIM, n_heads=HEADS, bert_cache=True)        # GloVe
+    with pytest.raises(ValueError, match="bert_cache"):
+        bert_model(tiny_bert_dir, multi_view=True, bert_cache=True)
+
+
 # --- MultiViewEncoder : titre, abstract et catégorie (fastformer_multi_view) ---------------
 # catégories de NEWS par ordre alphabétique : finance = 1, lifestyle = 2, news = 3, tech = 4, weather = 5
 
