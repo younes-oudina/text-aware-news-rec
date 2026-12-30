@@ -8,7 +8,7 @@ Text-aware news recommendation for articles with few or no clicks, on MIND-small
 ```
 text-aware-news-rec/
 ├── configs/        # one YAML per model
-├── data/           # MIND-small
+├── data/           # MIND-small (MIND-large as an option, in data/large/)
 ├── scripts/        # downloads: MIND, GloVe
 ├── src/newsrec/    # preprocessing, models, training, evaluation, metrics
 ├── tests/
@@ -25,6 +25,7 @@ Requirement: [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/younes-oudina/text-aware-news-rec.git && cd text-aware-news-rec
 uv sync                         # creates .venv and installs the dependencies
 bash scripts/download_data.sh   # downloads MIND-small into data/
+bash scripts/download_data.sh large   # optional: MIND-large (the whole MIND) into data/large/
 bash scripts/download_glove.sh  # GloVe word vectors into data/glove/ (for the Fastformer)
 uv run prepare-data             # preprocessing: train / valid / test + summary
 ```
@@ -104,6 +105,14 @@ To evaluate a trained model on the test set without training it again (`test.csv
 ```bash
 uv run test fastformer                    # the last run of fastformer in results/
 uv run test fastformer_20261229-220249    # this run
+```
+
+**MIND-large** (optional; MIND-small stays the default): after `bash scripts/download_data.sh large`, `--mind large` trains on the whole MIND, with the same split (train Nov 9 – 13, valid Nov 14, test Nov 15). Its official test (Nov 16 – 22) has no labels: only the [official leaderboard](https://www.codabench.org/competitions/13967/) scores it, from the `prediction.zip` written by `uv run predict`. It needs much more memory (estimated: more than 15 GB of RAM), so Kaggle rather than a laptop.
+
+```bash
+uv run train --config configs/fastformer.yaml --mind large   # training on MIND-large
+uv run test fastformer                                       # test (Nov 15), on the MIND of its config.json
+uv run predict fastformer                                    # prediction.zip in its folder, for Codabench
 ```
 
 **Notebook**: `notebooks/03_training.ipynb` runs the same loop step by step, compares the models on valid (then once on test, at the end) and saves each one in `results/` (`LOAD` reloads saved models to evaluate them without training, and its last cell tests one precise folder of `results/`, like `uv run test`); it also runs on Google Colab or Kaggle (links in its first cell), where the runs go to Google Drive or to the notebook's output (`/kaggle/working/results`).

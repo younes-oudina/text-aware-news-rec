@@ -19,6 +19,7 @@ dependencies = [
 prepare-data = "newsrec.data.mind:main"   # uv run prepare-data : prétraitement + résumé
 train = "newsrec.train:main"              # uv run train : entraînement + évaluation
 test = "newsrec.train:run_test"           # uv run test fastformer : un modèle entraîné évalué sur le test
+predict = "newsrec.predict:main"          # uv run predict <dossier> : prediction.zip pour Codabench (MIND-large)
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

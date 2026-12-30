@@ -6,6 +6,9 @@ Les fichiers bruts de data/ ne sont jamais modifiés : tout se fait en mémoire.
     train/behaviors.tsv, 14 novembre      ->  valid  (suivi pendant l'entraînement)
     dev/behaviors.tsv,   15 novembre      ->  test   (évalué une seule fois, à la fin)
 
+En option, MIND-large (MIND entier, dans data/large/) : le même découpage, plus le test officiel
+test/behaviors.tsv (16 – 22 novembre), sans étiquettes, noté seulement par Codabench (voir predict.py).
+
 Utilisation :
 
     from newsrec.data.mind import DataConfig, load_mind
@@ -28,11 +31,15 @@ from typing import NamedTuple
 import pandas as pd
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+# MIND-small par défaut ; MIND-large en option (bash scripts/download_data.sh large)
+MIND_DIRS = {"small": DEFAULT_DATA_DIR, "large": DEFAULT_DATA_DIR / "large"}
 TRAIN_DAYS = range(9, 15)  # jours de novembre 2019 couverts par train/behaviors.tsv
 
 NEWS_COLUMNS = ["news_id", "category", "subcategory", "title", "abstract", "url",
                 "title_entities", "abstract_entities"]
 BEHAVIOR_COLUMNS = ["impression_id", "user_id", "time", "history", "impressions"]
+# lus comme du texte, même dans un morceau où tous les historiques sont vides (sinon : des nombres NaN)
+BEHAVIOR_DTYPES = {"history": str, "impressions": str}
 
 
 @dataclass
@@ -68,10 +75,13 @@ class MindData(NamedTuple):
 
 
 def read_news(data_dir: Path) -> pd.DataFrame:
-    """Fusionne les news.tsv de train/ et dev/ (un article commun a le même contenu dans les deux)."""
+    """Fusionne les news.tsv de train/, dev/ et test/ s'il existe (un article commun a le même contenu)."""
+    splits = ["train", "dev"]
+    if (data_dir / "test" / "news.tsv").exists():   # MIND-large : les articles du test officiel
+        splits.append("test")
     frames = [pd.read_csv(data_dir / split / "news.tsv", sep="\t", names=NEWS_COLUMNS,
                           quoting=csv.QUOTE_NONE)
-              for split in ("train", "dev")]
+              for split in splits]
     news = pd.concat(frames).drop_duplicates("news_id").set_index("news_id")
     news["title"] = news["title"].str.split().str.join(" ")  # espaces multiples -> un seul
     news["abstract"] = news["abstract"].fillna("")
@@ -85,9 +95,23 @@ def read_behaviors(path: Path, max_history: int | None = None) -> pd.DataFrame:
         impression_id, user_id, time
         history     liste des news_id cliqués avant la période, du plus ancien au plus récent
         candidates  liste des news_id affichés dans l'impression
-        labels      liste de 0/1, alignée sur candidates (1 = cliqué)
+        labels      liste de 0/1, alignée sur candidates (1 = cliqué ; -1 = inconnu, test officiel)
     """
-    df = pd.read_csv(path, sep="\t", names=BEHAVIOR_COLUMNS, quoting=csv.QUOTE_NONE)
+    df = pd.read_csv(path, sep="\t", names=BEHAVIOR_COLUMNS, dtype=BEHAVIOR_DTYPES,
+                     quoting=csv.QUOTE_NONE)
+    return parse_behaviors(df, max_history)
+
+
+def read_behaviors_by_chunk(path: Path, max_history: int | None = None, chunksize: int = 100_000):
+    """Comme read_behaviors, par morceaux de chunksize impressions (le test officiel ne tient pas en mémoire)."""
+    chunks = pd.read_csv(path, sep="\t", names=BEHAVIOR_COLUMNS, dtype=BEHAVIOR_DTYPES,
+                         quoting=csv.QUOTE_NONE, chunksize=chunksize)
+    for df in chunks:
+        yield parse_behaviors(df, max_history)
+
+
+def parse_behaviors(df: pd.DataFrame, max_history: int | None = None) -> pd.DataFrame:
+    """Met en forme les colonnes brutes d'un behaviors.tsv (voir read_behaviors)."""
     df["time"] = pd.to_datetime(df["time"], format="%m/%d/%Y %I:%M:%S %p")
 
     history = df["history"].fillna("").str.split()
@@ -96,9 +120,10 @@ def read_behaviors(path: Path, max_history: int | None = None) -> pd.DataFrame:
     df["history"] = history
 
     # "N55689-1 N35729-0" -> candidates ["N55689", "N35729"], labels [1, 0]
+    # test officiel de MIND-large, sans étiquettes : "N55689 N35729" -> labels [-1, -1]
     pairs = df.pop("impressions").str.split()
-    df["candidates"] = pairs.apply(lambda ps: [p[:-2] for p in ps])
-    df["labels"] = pairs.apply(lambda ps: [int(p[-1]) for p in ps])
+    df["candidates"] = pairs.apply(lambda ps: [p.split("-")[0] for p in ps])
+    df["labels"] = pairs.apply(lambda ps: [int(p.split("-")[1]) if "-" in p else -1 for p in ps])
     return df
 
 

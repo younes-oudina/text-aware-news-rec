@@ -1,4 +1,4 @@
-"""Ce qui sert à plusieurs fichiers de tests : un tout petit BERT, sans rien télécharger."""
+"""Ce qui sert à plusieurs fichiers de tests : un tout petit BERT et un tout petit MIND, sans rien télécharger."""
 
 import pytest
 import torch
@@ -24,3 +24,47 @@ def tiny_bert_dir(tmp_path_factory):
                         num_attention_heads=2, intermediate_size=32, max_position_embeddings=64)
     BertModel(config, add_pooling_layer=False).save_pretrained(folder)
     return folder
+
+
+# Un tout petit MIND-large : 7 articles, le train (13 et 14 novembre), le dev (15 novembre)
+# et le test officiel (16 – 18 novembre), sans étiquettes, avec N7 qui n'apparaît que là.
+TINY_NEWS = {
+    "N1": "sports\tgolf\tDogs love parks", "N2": "sports\tnba\tCats sleep all day",
+    "N3": "sports\tgolf\tStocks fall again", "N4": "news\tmovies\tNew phone released",
+    "N5": "sports\tnba\tRain expected tomorrow", "N6": "news\tmovies\tDogs sleep again",
+    "N7": "sports\tgolf\tCats love rain",
+}
+TINY_SPLITS = {
+    "train": (["N1", "N2", "N3", "N4", "N5"], [
+        "1\tU1\t11/13/2019 8:00:00 AM\tN2 N3\tN1-1 N4-0 N5-0",
+        "2\tU2\t11/13/2019 9:00:00 AM\tN1\tN1-1 N2-0",
+        "3\tU1\t11/14/2019 8:00:00 AM\tN2 N3\tN1-1 N5-0",
+        "4\tU3\t11/14/2019 9:00:00 AM\t\tN4-1 N2-0",          # historique vide
+    ]),
+    "dev": (["N4", "N5", "N6"], [
+        "1\tU1\t11/15/2019 8:00:00 AM\tN2 N3\tN6-0 N1-1 N4-0",
+        "2\tU2\t11/15/2019 9:00:00 AM\tN1 N4\tN5-1 N6-0",
+    ]),
+    "test": (["N5", "N6", "N7"], [                               # le test officiel : sans étiquettes
+        "1\tU1\t11/16/2019 8:00:00 AM\tN2 N3\tN7 N1 N5",
+        "2\tU4\t11/17/2019 9:00:00 AM\tN6\tN2 N7",
+        "3\tU2\t11/18/2019 10:00:00 AM\tN1\tN4",
+    ]),
+}
+
+
+def write_tiny_mind(folder, splits=("train", "dev", "test")):
+    """Écrit news.tsv et behaviors.tsv de chaque ensemble dans folder/<ensemble>/, au format de MIND."""
+    for split in splits:
+        news_ids, behaviors = TINY_SPLITS[split]
+        (folder / split).mkdir(parents=True)
+        news = [f"{n}\t{TINY_NEWS[n]}\tabstract of {n}\thttps://x\t[]\t[]" for n in news_ids]
+        (folder / split / "news.tsv").write_text("\n".join(news) + "\n", encoding="utf-8")
+        (folder / split / "behaviors.tsv").write_text("\n".join(behaviors) + "\n", encoding="utf-8")
+    return folder
+
+
+@pytest.fixture
+def tiny_mind_dir(tmp_path):
+    """Le dossier d'un tout petit MIND-large (train, dev et test officiel)."""
+    return write_tiny_mind(tmp_path / "large")

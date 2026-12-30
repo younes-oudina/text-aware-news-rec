@@ -28,6 +28,7 @@ htmlcov/
 *.npz
 *.pt
 *.ckpt
+prediction.zip   # prédictions pour Codabench (MIND-large), environ 100 Mo
 checkpoints/
 runs/
 wandb/

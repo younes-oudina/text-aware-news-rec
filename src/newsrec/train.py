@@ -16,6 +16,7 @@ Ou avec les réglages d'un fichier de configs/ (une option tapée remplace celle
 
 Sur le GPU s'il y en a un (défaut : --device auto), ou en le forçant : --device cpu, --device cuda.
 Arrêt anticipé après 2 époques de suite sans meilleure AUC sur valid : --patience 2.
+Sur MIND-small par défaut ; sur MIND-large en option (bash scripts/download_data.sh large) : --mind large.
 
 Reprendre un entraînement interrompu (il repart au début de l'époque coupée) :
 
@@ -52,7 +53,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm   # texte dans le terminal, barre graphique dans un notebook (Colab, Jupyter)
 
-from newsrec.data.mind import DataConfig, MindData, build_news_index, load_mind
+from newsrec.data.mind import MIND_DIRS, DataConfig, MindData, build_news_index, load_mind
 from newsrec.data.sampling import TrainDataset
 from newsrec.device import get_device, model_device, to_device
 from newsrec.evaluate import evaluate_model, train_clicks
@@ -260,6 +261,8 @@ def main():
                         help="arrêt anticipé : après N époques de suite sans meilleure AUC sur valid (défaut : aucun)")
     parser.add_argument("--weight-decay", type=float, default=0.0,
                         help="régularisation L2 des poids (0 = aucune), ex. 1e-4")
+    parser.add_argument("--mind", choices=list(MIND_DIRS), default="small",
+                        help="small (défaut) ou large : MIND entier, dans data/large/")
     parser.add_argument("--max-history", type=int, default=50)
     parser.add_argument("--sample-frac", type=float, default=1.0,
                         help="fraction des impressions gardée, pour un essai rapide")
@@ -309,7 +312,8 @@ def main():
     checkpoint = None if run_dir is None else run_dir / "checkpoint.pt"
 
     # 1. les données
-    data_config = DataConfig(max_history=config["max_history"], sample_frac=config["sample_frac"],
+    data_config = DataConfig(data_dir=MIND_DIRS[config.get("mind", "small")],
+                             max_history=config["max_history"], sample_frac=config["sample_frac"],
                              seed=config["seed"])
     data = load_mind(data_config)
     news_index = build_news_index(data.news)
@@ -402,8 +406,9 @@ def run_test():
         config = json.load(f)
     print(f"lancement : {short(run_dir)}")
 
-    # 1. les données entières, avec la longueur d'historique du lancement
-    data = load_mind(DataConfig(max_history=config.get("max_history", 50)))
+    # 1. les données entières du lancement (MIND-small ou MIND-large), avec sa longueur d'historique
+    data = load_mind(DataConfig(data_dir=MIND_DIRS[config.get("mind", "small")],
+                                max_history=config.get("max_history", 50)))
     news_index = build_news_index(data.news)
 
     # 2. le modèle enregistré, évalué sur le test, sur le CPU ou le GPU

@@ -18,7 +18,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 import newsrec.train
-from newsrec.data.mind import MindData
+from newsrec.data.mind import MIND_DIRS, MindData
 from newsrec.data.sampling import TrainDataset
 from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, train_clicks
@@ -385,6 +385,19 @@ def test_main_no_save(monkeypatch, tmp_path):
     assert run_main(monkeypatch, tmp_path, "--epochs", "1", "--no-save") == []
 
 
+def test_main_mind_small_par_defaut_mind_large_en_option(monkeypatch, tmp_path):
+    configs = []                                        # le DataConfig reçu par load_mind
+    monkeypatch.setattr("newsrec.train.load_mind", lambda config: configs.append(config) or make_data())
+    for folder, options in [("small", []), ("large", ["--mind", "large"])]:
+        monkeypatch.setattr(sys, "argv", ["train", "--epochs", "1", "--results-dir", str(tmp_path / folder),
+                                          *options])
+        main()
+    assert configs[0].data_dir == MIND_DIRS["small"]
+    assert configs[1].data_dir == MIND_DIRS["large"]
+    run_dir = sorted((tmp_path / "large").iterdir())[0]
+    assert read_run_config(run_dir)["mind"] == "large"
+
+
 # --- la commande uv run test --------------------------------------------------------------
 
 def make_runs(tmp_path, names):
@@ -450,6 +463,12 @@ def test_run_test_garde_l_historique_du_lancement_et_tout_le_test(monkeypatch, t
     config = run_test_command(monkeypatch, tmp_path, "subcategory")
     assert config.max_history == 7
     assert config.sample_frac == 1.0      # le test entier, même après un essai sur une partie des données
+
+
+def test_run_test_lit_les_donnees_du_lancement(monkeypatch, tmp_path):
+    run_main(monkeypatch, tmp_path, "--epochs", "1", "--mind", "large")
+    config = run_test_command(monkeypatch, tmp_path, "subcategory")
+    assert config.data_dir == MIND_DIRS["large"]
 
 
 def test_run_test_lancement_introuvable(monkeypatch, tmp_path, capsys):
