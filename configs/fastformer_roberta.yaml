@@ -1,12 +1,11 @@
-# Fastformer avec RoBERTa-base ajusté (2e étape) : uv run train --config configs/fastformer_roberta.yaml
+# Fastformer avec RoBERTa-base ajusté, en une seule étape : uv run train --config configs/fastformer_roberta.yaml
 # Titres : RoBERTa-base + pooling ; utilisateur : Fastformer user ; score = produit scalaire.
-# Les mêmes réglages que fastformer_minilm.yaml : seul le modèle de langue change.
-# Part des poids du dernier lancement de fastformer_roberta_frozen (1re étape, à lancer avant), puis
-# ajuste les 2 dernières couches de RoBERTa (11 et 12) ; les 10 premières restent figées, leur sortie
+# Les mêmes réglages que fastformer_minilm.yaml, sauf le modèle de langue et le départ : pas de run figé avant.
+# RoBERTa part de ses poids pré-entraînés, le reste (projection, pooling, Fastformer user) du hasard.
+# Les 2 dernières couches de RoBERTa (11 et 12) sont ajustées ; les 10 premières restent figées, leur sortie
 # est calculée une seule fois (bert_cache) : à chaque batch, seules les 2 dernières sont recalculées.
 # RoBERTa-base : 12 couches de taille 768, 125 M de paramètres (500 Mo). Il faut un GPU.
 model: fastformer_roberta
-init_from: fastformer_roberta_frozen   # son dernier lancement terminé (ou un dossier précis de results/)
 epochs: 8           # un maximum : la patience arrête avant si valid ne progresse plus
 batch_size: 64      # s'il n'y a plus assez de mémoire sur le GPU (CUDA out of memory) : 32
 lr: 0.0001          # projection, pooling et Fastformer user

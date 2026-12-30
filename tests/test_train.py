@@ -1043,7 +1043,8 @@ def test_yaml_bert_et_roberta_comme_minilm_sauf_le_modele_de_langue(family, name
         assert bert["model"] == f"fastformer_{family}{step}"
         assert bert["model_args"]["bert_name"] == name
         if step == "":
-            assert bert.pop("init_from") == f"fastformer_{family}_frozen"
+            # BERT part de son run figé ; RoBERTa se lance seul, en une étape
+            assert bert.pop("init_from", None) == {"bert": "fastformer_bert_frozen", "roberta": None}[family]
             minilm.pop("init_from")
 
         # tout le reste est pareil : l'écart entre les deux vient du modèle de langue

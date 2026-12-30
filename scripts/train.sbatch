@@ -21,7 +21,7 @@
 #   bash scripts/train.sbatch --setup                   # .venv-gpu (PyTorch avec CUDA), MiniLM, BERT et RoBERTa
 #
 # Les mêmes deux étapes avec BERT-base : configs/fastformer_bert_frozen.yaml, puis fastformer_bert.yaml ;
-# avec RoBERTa-base : configs/fastformer_roberta_frozen.yaml, puis fastformer_roberta.yaml.
+# avec RoBERTa-base, une seule étape : configs/fastformer_roberta.yaml.
 # Si .venv-gpu existe déjà, télécharger seulement les modèles de langue, sans toucher à l'environnement :
 #
 #   bash scripts/train.sbatch --download

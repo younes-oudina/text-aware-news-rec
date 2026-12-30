@@ -70,8 +70,8 @@ uv run train --config configs/fastformer_minilm_multi_view_frozen.yaml   # MiniL
 uv run train --config configs/fastformer_minilm_multi_view.yaml   # then its last 2 layers tuned
 uv run train --config configs/fastformer_bert_frozen.yaml   # the same two steps with BERT-base: frozen,
 uv run train --config configs/fastformer_bert.yaml      # then its last 2 layers tuned (GPU needed)
-uv run train --config configs/fastformer_roberta_frozen.yaml   # and with RoBERTa-base (pre-trained on news too),
-uv run train --config configs/fastformer_roberta.yaml   # same two steps
+uv run train --config configs/fastformer_roberta.yaml   # RoBERTa-base (pre-trained on news too), last 2 layers tuned in one step (GPU needed)
+uv run train --config configs/fastformer_roberta_frozen.yaml   # RoBERTa-base frozen (optional)
 uv run train --device cpu                               # force the CPU (default: auto = GPU if there is one)
 uv run train --help                                     # all options
 ```
@@ -84,7 +84,7 @@ uv run train --help                                     # all options
 
 **Starting from a run**: `--init-from <run folder or model>` starts from the weights of a run (for a model: its last finished run), e.g. `init_from: fastformer_minilm_frozen` in `fastformer_minilm.yaml`; `--bert-lr 2e-5` gives BERT its own learning rate, the rest keeps `--lr`.
 
-**SLURM cluster**: `scripts/train.sbatch` trains on a GPU, then evaluates on the test set (`--test`). Once, on the login node: `bash scripts/train.sbatch --setup` (a `.venv-gpu` with the CUDA build of PyTorch, MiniLM, BERT-base and RoBERTa-base; `--download` fetches only the language models, into an existing `.venv-gpu`). Then, from the project folder: `sbatch scripts/train.sbatch --config configs/fastformer_minilm_frozen.yaml`, and once it has finished, `sbatch scripts/train.sbatch --config configs/fastformer_minilm.yaml` (same with `fastformer_bert_frozen.yaml`, then `fastformer_bert.yaml`, or their `fastformer_roberta` versions). The job's log goes to `slurm-newsrec-<job id>.out`.
+**SLURM cluster**: `scripts/train.sbatch` trains on a GPU, then evaluates on the test set (`--test`). Once, on the login node: `bash scripts/train.sbatch --setup` (a `.venv-gpu` with the CUDA build of PyTorch, MiniLM, BERT-base and RoBERTa-base; `--download` fetches only the language models, into an existing `.venv-gpu`). Then, from the project folder: `sbatch scripts/train.sbatch --config configs/fastformer_minilm_frozen.yaml`, and once it has finished, `sbatch scripts/train.sbatch --config configs/fastformer_minilm.yaml` (same with `fastformer_bert_frozen.yaml`, then `fastformer_bert.yaml`; `fastformer_roberta.yaml` runs on its own, in one step). The job's log goes to `slurm-newsrec-<job id>.out`.
 
 `--test` also evaluates on the test set: do it only once, at the end, with the settings chosen on valid.
 
