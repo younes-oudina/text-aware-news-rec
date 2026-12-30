@@ -25,8 +25,8 @@ from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
 from newsrec.models.fastformer import MultiViewEncoder
-from newsrec.train import (CONFIGS_DIR, MODELS, build_model, fit, load_model, main, read_config,
-                           save_run, softmax_loss, train_one_epoch)
+from newsrec.train import (CONFIGS_DIR, MODELS, build_model, evaluate_run, find_run, fit, load_model,
+                           main, read_config, run_test, save_run, softmax_loss, train_one_epoch)
 
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
 
@@ -58,7 +58,7 @@ def make_data():
                                       "A city park opens", "", "Clouds and wind"]},
                         index=pd.Index(list(NEWS_INDEX), name="news_id"))
     return MindData(news, make_behaviors(20), make_behaviors(10, seed=1),
-                    make_behaviors(10, seed=2))
+                    make_behaviors(12, seed=2))    # 12 impressions de test, 10 de valid : on les distingue
 
 
 class BiasModel(nn.Module):
@@ -383,6 +383,79 @@ def test_main_avec_test(monkeypatch, tmp_path):
 
 def test_main_no_save(monkeypatch, tmp_path):
     assert run_main(monkeypatch, tmp_path, "--epochs", "1", "--no-save") == []
+
+
+# --- la commande uv run test --------------------------------------------------------------
+
+def make_runs(tmp_path, names):
+    """Des dossiers de lancement terminés (avec un model.pt vide), pour find_run."""
+    for name in names:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "model.pt").touch()
+
+
+def test_find_run_dernier_lancement_du_modele(tmp_path):
+    make_runs(tmp_path, ["fastformer_20261229-154657", "fastformer_20261229-220249",
+                         "fastformer_multi_view_20261230-090000"])
+    (tmp_path / "fastformer_20261230-100000").mkdir()    # en cours : pas encore de model.pt
+    assert find_run("fastformer", tmp_path) == tmp_path / "fastformer_20261229-220249"
+    assert find_run("fastformer_multi_view", tmp_path) == tmp_path / "fastformer_multi_view_20261230-090000"
+
+
+def test_find_run_par_nom_de_dossier_ou_chemin(tmp_path):
+    make_runs(tmp_path, ["fastformer_20261229-154657", "fastformer_20261229-220249"])
+    assert find_run("fastformer_20261229-154657", tmp_path) == tmp_path / "fastformer_20261229-154657"
+    assert find_run(str(tmp_path / "fastformer_20261229-154657")) == tmp_path / "fastformer_20261229-154657"
+
+
+def test_find_run_introuvable(tmp_path):
+    make_runs(tmp_path, ["fastformer_multi_view_20261230-090000"])    # pas un lancement de fastformer
+    with pytest.raises(FileNotFoundError):
+        find_run("fastformer", tmp_path)
+
+
+def test_evaluate_run_ecrit_test_csv_et_le_renvoie(monkeypatch, tmp_path):
+    run_dir = run_main(monkeypatch, tmp_path, "--epochs", "1", "--lr", "0.1", "--batch-size", "8")[0]
+    data = make_data()
+    test = evaluate_run(run_dir, data, NEWS_INDEX)
+    assert test.loc["tous", "impressions"] == 12    # le test de make_data, pas le valid (10)
+    again = evaluate_model(load_model(run_dir, data, NEWS_INDEX), data.test, NEWS_INDEX, train_clicks(data.train))
+    assert test["AUC"].tolist() == pytest.approx(again["AUC"].tolist(), nan_ok=True)
+    saved = pd.read_csv(run_dir / "test.csv", index_col=0)
+    assert saved["AUC"].tolist() == pytest.approx(test["AUC"].tolist(), nan_ok=True)
+
+
+def run_test_command(monkeypatch, tmp_path, *options):
+    """Lance run_test() avec ces options, sur make_data() au lieu de MIND, avec les lancements de tmp_path."""
+    configs = []                                        # le DataConfig reçu par load_mind
+    monkeypatch.setattr("newsrec.train.load_mind", lambda config: configs.append(config) or make_data())
+    monkeypatch.setattr(sys, "argv", ["test", "--results-dir", str(tmp_path), *options])
+    run_test()
+    return configs[0]
+
+
+def test_run_test_redonne_le_test_csv_de_train_test(monkeypatch, tmp_path):
+    run_dir = run_main(monkeypatch, tmp_path, "--epochs", "1", "--lr", "0.1", "--batch-size", "8", "--test")[0]
+    expected = pd.read_csv(run_dir / "test.csv", index_col=0)
+    assert expected.loc["tous", "impressions"] == 12    # le test de make_data, pas le valid (10)
+    (run_dir / "test.csv").unlink()
+
+    run_test_command(monkeypatch, tmp_path, "subcategory")
+
+    pd.testing.assert_frame_equal(pd.read_csv(run_dir / "test.csv", index_col=0), expected)
+
+
+def test_run_test_garde_l_historique_du_lancement_et_tout_le_test(monkeypatch, tmp_path):
+    run_main(monkeypatch, tmp_path, "--epochs", "1", "--max-history", "7", "--sample-frac", "0.5")
+    config = run_test_command(monkeypatch, tmp_path, "subcategory")
+    assert config.max_history == 7
+    assert config.sample_frac == 1.0      # le test entier, même après un essai sur une partie des données
+
+
+def test_run_test_lancement_introuvable(monkeypatch, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run_test_command(monkeypatch, tmp_path, "fastformer")
+    assert "aucun lancement fastformer" in capsys.readouterr().err
 
 
 # --- point de reprise et --resume ---------------------------------------------------------

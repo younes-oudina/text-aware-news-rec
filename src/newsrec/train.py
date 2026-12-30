@@ -24,6 +24,14 @@ Reprendre un entraînement interrompu (il repart au début de l'époque coupée)
 Recharger un modèle enregistré :
 
     model = load_model("results/subcategory_20261225-143005", data, news_index)
+
+Évaluer un modèle déjà entraîné sur le test (test.csv écrit dans son dossier), son dernier lancement
+ou un lancement précis :
+
+    uv run test fastformer
+    uv run test fastformer_20261229-220249
+
+Ou depuis Python (le notebook 03) : evaluate_run("results/fastformer_20261229-220249", data, news_index)
 """
 
 from __future__ import annotations
@@ -342,6 +350,69 @@ def main():
         if checkpoint.exists():
             checkpoint.unlink()                    # entraînement terminé : plus besoin de reprise
         print(f"\nenregistré dans {short(run_dir)}")
+
+
+def evaluate_run(run_dir: str | Path, data: MindData, news_index: dict[str, int],
+                 device: str | torch.device = "cpu") -> pd.DataFrame:
+    """Recharge le modèle d'un lancement, l'évalue sur le test et écrit test.csv dans son dossier."""
+    run_dir = Path(run_dir)
+    model = load_model(run_dir, data, news_index).to(device)
+    clicks = train_clicks(data.train)   # pour les groupes de popularité
+
+    test = evaluate_model(model, data.test, news_index, clicks, desc="test")
+    test.to_csv(run_dir / "test.csv")
+    return test
+
+
+def find_run(name: str, results_dir: Path = RESULTS_DIR) -> Path:
+    """Le dossier d'un lancement : son chemin, son nom dans results/, ou le dernier lancement d'un modèle."""
+    path = Path(name)
+    if path.is_dir():                              # ex. results/fastformer_20261229-220249
+        return path
+    if (results_dir / name).is_dir():              # ex. fastformer_20261229-220249
+        return results_dir / name
+
+    # ex. fastformer : ses lancements terminés (avec model.pt), pas ceux de fastformer_multi_view
+    runs = []
+    for run in results_dir.glob(f"{name}_*"):
+        model = run.name.rsplit("_", 1)[0]         # fastformer_20261229-220249 -> fastformer
+        if model == name and (run / "model.pt").exists():
+            runs.append(run)
+    if not runs:
+        raise FileNotFoundError(f"aucun lancement {name} dans {short(results_dir)}")
+    return max(runs)                               # le nom finit par la date : le plus grand est le dernier
+
+
+def run_test():
+    parser = argparse.ArgumentParser(description="Évalue un modèle déjà entraîné sur le test et écrit test.csv dans son dossier.")
+    parser.add_argument("run", help="un modèle (son dernier lancement), ex. fastformer, "
+                                    "ou un dossier de results/, ex. fastformer_20261229-220249")
+    parser.add_argument("--device", default="auto",
+                        help="auto (le GPU s'il y en a un, sinon le CPU), cpu, cuda ou cuda:1…")
+    parser.add_argument("--results-dir", type=Path, default=RESULTS_DIR,
+                        help="dossier où chercher les lancements")
+    args = parser.parse_args()
+
+    # 0. le lancement et ses réglages
+    try:
+        run_dir = find_run(args.run, args.results_dir)
+    except FileNotFoundError as error:
+        parser.error(str(error))
+    with open(run_dir / "config.json", encoding="utf-8") as f:
+        config = json.load(f)
+    print(f"lancement : {short(run_dir)}")
+
+    # 1. les données entières, avec la longueur d'historique du lancement
+    data = load_mind(DataConfig(max_history=config.get("max_history", 50)))
+    news_index = build_news_index(data.news)
+
+    # 2. le modèle enregistré, évalué sur le test, sur le CPU ou le GPU
+    device = get_device(args.device)
+    print(f"device : {device}")
+    test = evaluate_run(run_dir, data, news_index, device)
+    print("\ntest :")
+    print(test.round(4).to_string())
+    print(f"\nenregistré dans {short(run_dir / 'test.csv')}")
 
 
 def short(path: Path) -> Path:
