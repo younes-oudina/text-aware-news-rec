@@ -247,7 +247,8 @@ NEWS = pd.DataFrame({"title": ["Dogs love parks", "Cats sleep all day", "Stocks 
                                "Dogs love parks", "New phone released", "Rain expected tomorrow"],
                      "abstract": ["Dogs run in the park", "", "Markets drop again",
                                   "A city park opens", "", "Clouds and wind"],
-                     "category": ["lifestyle", "lifestyle", "finance", "news", "tech", "weather"]},
+                     "category": ["lifestyle", "lifestyle", "finance", "news", "tech", "weather"],
+                     "subcategory": ["pets", "sleep", "markets", "parks", "phones", "forecast"]},
                     index=pd.Index([f"N{i}" for i in range(1, 7)], name="news_id"))
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
 
@@ -548,11 +549,11 @@ def test_model_bert_cache_apprend_sans_toucher_aux_couches_figees(tiny_bert_dir)
                for name, value in layers[1].state_dict().items())
 
 
-def test_bert_cache_seulement_avec_bert_sans_multi_view(tiny_bert_dir):
+def test_bert_cache_seulement_avec_bert_sans_la_vue_abstract(tiny_bert_dir):
     with pytest.raises(ValueError, match="bert_cache"):
         build_fastformer(NEWS, NEWS_INDEX, dim=DIM, n_heads=HEADS, bert_cache=True)        # GloVe
     with pytest.raises(ValueError, match="bert_cache"):
-        bert_model(tiny_bert_dir, multi_view=True, bert_cache=True)
+        bert_model(tiny_bert_dir, multi_view=True, bert_cache=True)                        # avec l'abstract
 
 
 # --- MultiViewEncoder : titre, abstract et catégorie (fastformer_multi_view) ---------------
@@ -695,3 +696,126 @@ def test_multi_view_bert_apprend_avec_fit(tiny_bert_dir):
     history = fit(model, make_behaviors(32), None, NEWS_INDEX, epochs=5, batch_size=8, lr=1e-2,
                   verbose=False)
     assert history["loss"].iloc[-1] < history["loss"].iloc[0]
+
+
+# ---------- RoBERTa : le padding est le token 1, pas 0 ----------
+
+def test_build_fastformer_avec_roberta_padding_1(tmp_path):
+    from transformers import RobertaConfig, RobertaModel, RobertaTokenizer
+    letters = "abcdefghijklmnopqrstuvwxyzĠ"                       # Ġ : l'espace, chez RoBERTa
+    tokens = ["<s>", "<pad>", "</s>", "<unk>", "<mask>"] + list(letters) + [c.upper() for c in letters[:26]]
+    RobertaTokenizer(vocab={t: i for i, t in enumerate(tokens)}, merges=[]).save_pretrained(tmp_path)
+    torch.manual_seed(0)
+    config = RobertaConfig(vocab_size=len(tokens), hidden_size=16, num_hidden_layers=3, num_attention_heads=2,
+                           intermediate_size=32, max_position_embeddings=40, initializer_range=0.5)
+    RobertaModel(config, add_pooling_layer=False).save_pretrained(tmp_path)
+
+    news = NEWS.copy()
+    empty = news.index[-1]
+    news.loc[empty, "title"] = ""
+    model = build_fastformer(news, NEWS_INDEX, title_encoder="bert", bert_name=str(tmp_path), dim=DIM,
+                             n_heads=HEADS, title_length=12, bert_trainable_layers=1, bert_cache=True).eval()
+    assert model.news_encoder.pad_id == 1
+    assert model.news_words[0].tolist() == [1] * 12               # l'article de padding
+    assert model.news_words[NEWS_INDEX[empty]].tolist() == [1] * 12
+    assert model.news_words[1][0] == 0                            # <s>, un vrai token qui vaut 0
+
+    ids = torch.arange(len(NEWS_INDEX) + 1)
+    with torch.no_grad():
+        cached = model.news_vectors(ids)
+        model.bert_cache = False
+        full = model.news_vectors(ids)
+    torch.testing.assert_close(cached, full, atol=2e-3, rtol=0)   # le cache est en float16
+    assert (full[0] == 0).all() and (full[NEWS_INDEX[empty]] == 0).all()
+    assert full[1].abs().max() > 0.01
+
+
+# --- multi-vues sans abstract : titre (BERT) + catégorie + sous-catégorie -------------------
+
+def category_model(tiny_bert_dir, **kwargs):
+    return bert_model(tiny_bert_dir, multi_view=True, use_abstract=False, use_subcategory=True, **kwargs)
+
+
+def test_multi_view_titre_categorie_sous_categorie(tiny_bert_dir):
+    model = category_model(tiny_bert_dir)
+    encoder = model.news_encoder
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6 + 1 + 1)     # titre | catégorie | sous-catégorie
+    # catégories : finance 1, lifestyle 2, news 3, tech 4, weather 5
+    assert model.news_words[:, 6].tolist() == [0, 2, 2, 1, 3, 4, 5]
+    # sous-catégories : forecast 1, markets 2, parks 3, pets 4, phones 5, sleep 6
+    assert model.news_words[:, 7].tolist() == [0, 4, 6, 2, 3, 5, 1]
+    assert encoder.category_embedding.weight.shape == (5 + 1, 100)
+    assert encoder.subcategory_embedding.weight.shape == (6 + 1, 100)
+    assert not hasattr(encoder, "abstract_encoder")
+
+
+def test_multi_view_sans_abstract_poids_egaux_donne_la_moyenne_des_trois_vues(tiny_bert_dir):
+    model = category_model(tiny_bert_dir).eval()
+    encoder = model.news_encoder
+    torch.nn.init.zeros_(encoder.fusion.query.weight)                     # toutes les notes à 0 : poids 1/3
+    words = model.news_words[1:]
+    with torch.no_grad():
+        r_title = encoder.title_encoder(words[:, :6])
+        r_cat = torch.relu(encoder.category_proj(encoder.category_embedding(words[:, 6])))
+        r_sub = torch.relu(encoder.subcategory_proj(encoder.subcategory_embedding(words[:, 7])))
+        out = encoder(words)
+        padding = encoder(model.news_words[:1])
+    torch.testing.assert_close(out, (r_title + r_cat + r_sub) / 3, atol=1e-6, rtol=0)
+    assert torch.equal(padding, torch.zeros(1, DIM))                      # l'article de padding
+
+
+def test_multi_view_meme_titre_autre_sous_categorie_autre_vecteur(tiny_bert_dir):
+    words = category_model(tiny_bert_dir).news_words[1:2]
+    encoder = category_model(tiny_bert_dir).eval().news_encoder
+    other = words.clone()
+    other[0, 7] = 1                                                       # une autre sous-catégorie
+    with torch.no_grad():
+        assert not torch.allclose(encoder(words), encoder(other))
+
+
+@pytest.mark.parametrize("trainable", [0, 1])
+def test_multi_view_sans_abstract_cache_comme_sans_cache(tiny_bert_dir, trainable):
+    model = category_model(tiny_bert_dir, bert_trainable_layers=trainable, bert_cache=True).eval()
+    ids = torch.arange(len(NEWS_INDEX) + 1)
+    with torch.no_grad():
+        cached = model.news_vectors(ids)
+        model.bert_cache = False
+        full = model.news_vectors(ids)
+    assert model.news_states.shape == (len(NEWS_INDEX) + 1, 6, 16)        # le cache : les titres seulement
+    torch.testing.assert_close(cached, full, atol=2e-3, rtol=0)
+    assert "news_states" not in model.state_dict()
+
+    # les vraies sorties des couches figées, en float32 : exactement pareil
+    encoder, words = model.news_encoder, model.news_words[1:]
+    with torch.no_grad():
+        states = encoder.title_encoder.bert.embeddings(input_ids=words[:, :6])
+        layers = encoder.title_encoder.bert.encoder.layer[:encoder.title_encoder.n_frozen]
+        states = encoder.title_encoder.run_layers(states, words[:, :6] != 0, layers)
+        torch.testing.assert_close(encoder(words, states), encoder(words), atol=1e-6, rtol=0)
+
+
+def test_multi_view_sans_abstract_apprend_les_categories_pas_les_couches_figees(tiny_bert_dir):
+    model = category_model(tiny_bert_dir, bert_trainable_layers=0, bert_cache=True)
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    history, mask, candidates = batch()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+    torch.nn.functional.cross_entropy(model(history, mask, candidates), torch.zeros(2, dtype=torch.long)).backward()
+    optimizer.step()
+    for name, p in model.named_parameters():
+        if ".bert." in name:
+            assert torch.equal(p, before[name])                           # MiniLM figé
+    for name in ["category_embedding", "subcategory_embedding", "category_proj", "subcategory_proj"]:
+        assert not torch.equal(getattr(model.news_encoder, name).weight, before[f"news_encoder.{name}.weight"])
+
+
+def test_multi_view_glove_sans_abstract():
+    model = build_fastformer(NEWS, NEWS_INDEX, title_length=4, word_dim=12, dim=DIM, n_heads=HEADS,
+                             multi_view=True, use_abstract=False, use_category=False, use_subcategory=True)
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 4 + 1)         # titre | sous-catégorie
+    vocab = build_vocab(list(NEWS["title"]))
+    assert model.news_encoder.title_encoder.embedding.weight.shape[0] == len(vocab) + 1   # sans les abstracts
+
+
+def test_multi_view_au_moins_une_vue_en_plus_du_titre():
+    with pytest.raises(ValueError, match="au moins une vue"):
+        build_fastformer(NEWS, NEWS_INDEX, multi_view=True, use_abstract=False, use_category=False)

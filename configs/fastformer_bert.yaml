@@ -1,0 +1,26 @@
+# Fastformer avec BERT-base ajusté (2e étape) : uv run train --config configs/fastformer_bert.yaml
+# Titres : BERT-base + pooling ; utilisateur : Fastformer user ; score = produit scalaire.
+# Les mêmes réglages que fastformer_minilm.yaml : seul le modèle de langue change.
+# Part des poids du dernier lancement de fastformer_bert_frozen (1re étape, à lancer avant), puis
+# ajuste les 2 dernières couches de BERT (11 et 12) ; les 10 premières restent figées, leur sortie
+# est calculée une seule fois (bert_cache) : à chaque batch, seules les 2 dernières sont recalculées.
+# BERT-base : 12 couches de taille 768, 110 M de paramètres (420 Mo). Il faut un GPU.
+model: fastformer_bert
+init_from: fastformer_bert_frozen   # son dernier lancement terminé (ou un dossier précis de results/)
+epochs: 8           # un maximum : la patience arrête avant si valid ne progresse plus
+batch_size: 64      # s'il n'y a plus assez de mémoire sur le GPU (CUDA out of memory) : 32
+lr: 0.0001          # projection, pooling et Fastformer user
+bert_lr: 0.00002    # les 2 couches de BERT : un plus petit pas, elles partent de poids déjà bons
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:         # réglages propres au modèle (arguments de build_fastformer, avec title_encoder="bert")
+  bert_name: bert-base-uncased   # BERT-base de Hugging Face
+  bert_trainable_layers: 2       # les 2 dernières couches de BERT ajustées (0 = BERT figé)
+  bert_cache: true               # la sortie des 10 couches figées calculée une fois pour tous les articles
+  title_length: 32               # tokens par titre, [CLS] et [SEP] compris : 99 % en ont au plus 29
+  dim: 256                       # taille des vecteurs des titres et de l'utilisateur
+  n_heads: 16                    # têtes du Fastformer user

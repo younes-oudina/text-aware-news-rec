@@ -1,12 +1,15 @@
-# Fastformer multi-vues avec MiniLM : uv run train --config configs/fastformer_minilm_multi_view.yaml
-# Articles : titre et abstract lus par MiniLM-L12 (le même MiniLM, un pooling pour chaque vue), plus la
-# catégorie, puis une somme pondérée par attention (comme NAML) ; utilisateur : Fastformer user ;
-# score = produit scalaire. Les mêmes réglages que fastformer_minilm.yaml, plus l'abstract et la catégorie.
-# MiniLM-L12 : 33 M de paramètres, téléchargé au premier lancement (130 Mo). Un GPU est conseillé.
+# Multi-vues avec MiniLM ajusté (2e étape) : uv run train --config configs/fastformer_minilm_multi_view.yaml
+# Articles : titre lu par MiniLM-L12, catégorie et sous-catégorie, une vue chacun, puis une somme pondérée
+# par attention (comme NAML), sans l'abstract ; utilisateur : Fastformer user ; score = produit scalaire.
+# Part des poids du dernier lancement de fastformer_minilm_multi_view_frozen (1re étape, à lancer avant),
+# puis ajuste les 2 dernières couches de MiniLM (11 et 12).
+# Les mêmes réglages que fastformer_minilm.yaml, plus les deux vues : l'écart vient d'elles.
 model: fastformer_minilm_multi_view
-epochs: 3
-batch_size: 32      # avec l'abstract, un clic prend 4 fois plus de mémoire : 64 serait trop juste pour un T4
-lr: 0.00005         # petit pas : on ajuste MiniLM, déjà entraîné
+init_from: fastformer_minilm_multi_view_frozen   # son dernier lancement terminé (ou un dossier précis de results/)
+epochs: 8           # un maximum : la patience arrête avant si valid ne progresse plus
+batch_size: 64      # plus petit qu'avec MiniLM figé : les 2 couches ajustées prennent de la mémoire
+lr: 0.0001          # projection, pooling et Fastformer user
+bert_lr: 0.00002    # les 2 couches de MiniLM : un plus petit pas, elles partent de poids déjà bons
 patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
 n_negatives: 4      # négatifs tirés pour chaque clic
 weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
@@ -15,10 +18,12 @@ seed: 0
 device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
 model_args:         # réglages propres au modèle (arguments de build_fastformer, avec title_encoder="bert" et multi_view=True)
   bert_name: sentence-transformers/all-MiniLM-L12-v2   # MiniLM-L12 de Hugging Face
-  bert_trainable_layers: 2       # dernières couches de MiniLM ajustées (0 = MiniLM figé)
+  bert_trainable_layers: 2       # les 2 dernières couches de MiniLM ajustées (0 = MiniLM figé)
+  bert_cache: true               # la sortie des 10 couches figées calculée une fois pour tous les articles
   title_length: 32               # tokens par titre, [CLS] et [SEP] compris : 99 % en ont au plus 29
-  abstract_length: 64            # tokens par abstract : 68 % des abstracts en ont au plus 64
-  use_category: true             # la vue catégorie (false : titre + abstract seulement)
-  category_dim: 100              # taille du vecteur de chaque catégorie, avant la couche dense
-  dim: 256                       # taille des vecteurs des articles et de l'utilisateur
+  use_abstract: false            # pas d'abstract : titre + catégorie + sous-catégorie
+  use_category: true             # la vue catégorie (18 dans MIND, ex. sports)
+  use_subcategory: true          # la vue sous-catégorie (270 dans MIND, ex. football_nfl)
+  category_dim: 100              # taille du vecteur de chaque (sous-)catégorie, avant la couche dense
+  dim: 256                       # taille des vecteurs des titres et de l'utilisateur
   n_heads: 16                    # têtes du Fastformer user

@@ -15,7 +15,9 @@ Wu et al. (2021), *Fastformer: Additive Attention Can Be All You Need*, arXiv:21
 
 Avec title_encoder="bert", BERT + pooling remplace « GloVe + Fastformer titre » (L tokens -> 256).
 Le modèle fastformer_minilm, c'est title_encoder="bert" avec MiniLM-L12 (MINILM_NAME), un petit BERT ;
-fastformer_minilm_frozen, le même avec MiniLM figé ; fastformer_minilm_multi_view, avec multi_view=True.
+fastformer_minilm_frozen, le même avec MiniLM figé.
+fastformer_bert_frozen et fastformer_bert : les deux mêmes étapes avec BERT-base (BERT_NAME) ;
+fastformer_roberta_frozen et fastformer_roberta : avec RoBERTa-base (ROBERTA_NAME).
 Avec bert_cache=True, la sortie des couches figées de BERT est calculée une seule fois pour tous les
 articles (le cache) : à chaque batch, seules les couches ajustées sont recalculées.
 
@@ -28,11 +30,20 @@ comme dans NAML (Wu et al., 2019, *Neural News Recommendation with Attentive Mul
 
     h_n = α_titre r_titre + α_abs r_abs + α_cat r_cat, avec des poids α calculés pour chaque article.
 
+use_abstract=False enlève l'abstract, use_subcategory=True ajoute la sous-catégorie. Les modèles
+fastformer_minilm_multi_view_frozen et fastformer_minilm_multi_view : titre lu par MiniLM + catégorie
++ sous-catégorie, sans l'abstract, avec les deux mêmes étapes que fastformer_minilm.
+
     uv run train --config configs/fastformer.yaml          # GloVe (scripts/download_glove.sh)
     uv run train --config configs/fastformer_minilm_frozen.yaml   # MiniLM-L12 figé (1re étape)
     uv run train --config configs/fastformer_minilm.yaml   # ses 2 dernières couches ajustées (2e étape, GPU)
+    uv run train --config configs/fastformer_bert_frozen.yaml   # BERT-base figé (1re étape)
+    uv run train --config configs/fastformer_bert.yaml     # ses 2 dernières couches ajustées (2e étape, GPU)
+    uv run train --config configs/fastformer_roberta_frozen.yaml   # RoBERTa-base, les deux mêmes étapes
+    uv run train --config configs/fastformer_roberta.yaml
     uv run train --config configs/fastformer_multi_view.yaml   # titre + abstract + catégorie
-    uv run train --config configs/fastformer_minilm_multi_view.yaml   # les mêmes vues, avec MiniLM
+    uv run train --config configs/fastformer_minilm_multi_view_frozen.yaml   # MiniLM + catégorie + sous-catégorie
+    uv run train --config configs/fastformer_minilm_multi_view.yaml   # puis ses 2 dernières couches ajustées
 
     model = build_fastformer(data.news, news_index, glove_path="data/glove/glove.6B.300d.txt")
     scores = model(history, history_mask, candidates)        # (B, C), comme les autres modèles
@@ -55,6 +66,8 @@ BERT_TITLE_LENGTH = 32                  # tokens BERT, [CLS] et [SEP] compris : 
 GLOVE_ABSTRACT_LENGTH = 50              # mots par abstract : 70 % des abstracts en ont au plus 50
 BERT_ABSTRACT_LENGTH = 64               # tokens BERT par abstract : 68 % des abstracts en ont au plus 64
 MINILM_NAME = "sentence-transformers/all-MiniLM-L12-v2"   # MiniLM-L12 : 12 couches de 384, 33 M de paramètres
+BERT_NAME = "bert-base-uncased"         # BERT-base : 12 couches de 768, 110 M de paramètres
+ROBERTA_NAME = "roberta-base"           # RoBERTa-base : 12 couches de 768, 125 M de paramètres
 CACHE_BATCH_SIZE = 512                  # titres passés ensemble dans BERT pour remplir le cache
 
 
@@ -176,49 +189,73 @@ class TitleEncoder(nn.Module):
 
 
 class MultiViewEncoder(nn.Module):
-    """Titre, abstract et, avec n_categories > 0, catégorie d'un article -> (…, dim), comme NAML.
+    """Plusieurs vues d'un article -> (…, dim), comme NAML : le titre, plus l'abstract, la catégorie
+    et la sous-catégorie si on les demande.
 
-    Chaque ligne de words contient le titre (title_length numéros), puis l'abstract, puis le numéro
-    de la catégorie s'il y a une vue catégorie. Les deux textes ont chacun leur encodeur (TitleEncoder
-    ou BertTitleEncoder), puis une somme pondérée des vues, avec des poids appris pour chaque article ;
-    une vue vide (abstract vide, article de padding) ne compte pas. pad_id : le numéro du padding des textes.
+    Chaque ligne de words contient le titre (title_length numéros), puis l'abstract, le numéro de la
+    catégorie et celui de la sous-catégorie, pour les vues demandées : abstract_encoder=None, n_categories=0
+    ou n_subcategories=0 : pas cette vue. Une somme pondérée des vues, avec des poids appris pour chaque
+    article ; une vue vide (abstract vide, article de padding) ne compte pas.
+    pad_id : le numéro du padding des textes.
     """
 
-    def __init__(self, title_encoder: nn.Module, abstract_encoder: nn.Module, title_length: int,
-                 dim: int = 256, n_categories: int = 0, category_dim: int = 100, pad_id: int = 0):
+    def __init__(self, title_encoder: nn.Module, abstract_encoder: nn.Module | None, title_length: int,
+                 dim: int = 256, n_categories: int = 0, category_dim: int = 100, pad_id: int = 0,
+                 n_subcategories: int = 0):
         super().__init__()
         self.title_length = title_length
         self.pad_id = pad_id
+        self.use_abstract = abstract_encoder is not None
         self.use_category = n_categories > 0
-        self.title_encoder = title_encoder                         # vue 1
-        self.abstract_encoder = abstract_encoder                   # vue 2
-        if self.use_category:                                      # vue 3
+        self.use_subcategory = n_subcategories > 0
+        self.title_encoder = title_encoder
+        if self.use_abstract:
+            self.abstract_encoder = abstract_encoder
+        if self.use_category:
             self.category_embedding = nn.Embedding(n_categories + 1, category_dim, padding_idx=0)
             self.category_proj = nn.Linear(category_dim, dim)
+        if self.use_subcategory:
+            self.subcategory_embedding = nn.Embedding(n_subcategories + 1, category_dim, padding_idx=0)
+            self.subcategory_proj = nn.Linear(category_dim, dim)
         self.fusion = AttentionPooling(dim)                        # les poids α des vues
 
-    def forward(self, words: torch.Tensor) -> torch.Tensor:
+    def forward(self, words: torch.Tensor, frozen: torch.Tensor | None = None) -> torch.Tensor:
+        # words : (…, L), les vues à la suite ; frozen : le cache des titres (BertTitleEncoder), ou None
         shape = words.shape
-        flat = words.reshape(-1, shape[-1])                     # (M, L_titre + L_abstract (+ 1))
+        flat = words.reshape(-1, shape[-1])                     # (M, L)
         title = flat[:, :self.title_length]                     # (M, L_titre)
-        if self.use_category:
-            abstract = flat[:, self.title_length:-1]            # (M, L_abstract)
-            category = flat[:, -1]                              # (M,)
-        else:
-            abstract = flat[:, self.title_length:]
+        rest = flat[:, self.title_length:]                      # abstract | catégorie | sous-catégorie
+        if self.use_subcategory:                                # la dernière colonne
+            subcategory, rest = rest[:, -1], rest[:, :-1]       # (M,)
+        if self.use_category:                                   # celle d'avant
+            category, rest = rest[:, -1], rest[:, :-1]          # (M,)
+        abstract = rest                                         # (M, L_abstract), vide sans la vue abstract
 
         # une vue par champ : (M, dim) chacune, et si elle est présente
-        views = [self.title_encoder(title), self.abstract_encoder(abstract)]
-        present = [(title != self.pad_id).any(dim=1), (abstract != self.pad_id).any(dim=1)]
+        if frozen is None:
+            views = [self.title_encoder(title)]
+        else:
+            views = [self.title_encoder(title, frozen)]
+        present = [(title != self.pad_id).any(dim=1)]
+        if self.use_abstract:
+            views.append(self.abstract_encoder(abstract))
+            present.append((abstract != self.pad_id).any(dim=1))
         if self.use_category:
             views.append(torch.relu(self.category_proj(self.category_embedding(category))))
             present.append(category != 0)
+        if self.use_subcategory:
+            views.append(torch.relu(self.subcategory_proj(self.subcategory_embedding(subcategory))))
+            present.append(subcategory != 0)
 
         # somme pondérée des vues présentes
         views = torch.stack(views, dim=1)                       # (M, nombre de vues, dim)
         present = torch.stack(present, dim=1)                   # (M, nombre de vues)
         vectors = self.fusion(views, present)                   # (M, dim)
         return vectors.reshape(*shape[:-1], -1)
+
+    def frozen_states(self, words: torch.Tensor) -> torch.Tensor:
+        """Le cache des titres (voir BertTitleEncoder.frozen_states) ; les catégories n'en ont pas besoin."""
+        return self.title_encoder.frozen_states(words[:, :self.title_length])
 
 
 class BertTitleEncoder(nn.Module):
@@ -330,7 +367,7 @@ class FastformerModel(nn.Module):
         self.news_encoder = news_encoder
         self.user_encoder = UserEncoder(dim, n_heads)
 
-        # bert_cache (avec BertTitleEncoder) : la sortie des couches figées de BERT pour chaque article,
+        # bert_cache (titres lus par BertTitleEncoder) : la sortie des couches figées de BERT pour chaque article,
         # calculée au premier appel ; pas dans model.pt (persistent=False), on la recalcule au chargement
         self.bert_cache = bert_cache
         self.register_buffer("news_states", None, persistent=False)
@@ -362,29 +399,32 @@ class FastformerModel(nn.Module):
 
 
 def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encoder: str = "glove",
-                     glove_path: str | None = None, bert_name: str = "bert-base-uncased",
+                     glove_path: str | None = None, bert_name: str = BERT_NAME,
                      bert_trainable_layers: int = 2, title_length: int | None = None,
                      word_dim: int = 300, dim: int = 256, n_heads: int = 16, dropout: float = 0.2,
                      multi_view: bool = False, abstract_length: int | None = None,
-                     use_category: bool = True, category_dim: int = 100,
-                     bert_cache: bool = False, seed: int = 0) -> FastformerModel:
+                     use_abstract: bool = True, use_category: bool = True, use_subcategory: bool = False,
+                     category_dim: int = 100, bert_cache: bool = False, seed: int = 0) -> FastformerModel:
     """Prépare les titres et l'encodeur des articles, puis crée le modèle.
 
     title_encoder = "glove" (le schéma) : GloVe + Fastformer titre, title_length mots par titre
     (20 par défaut) ; sans glove_path (essais, tests) : des vecteurs de mots tirés au hasard.
     title_encoder = "bert" : BERT (bert_name, de Hugging Face) + pooling, title_length tokens
     par titre (32 par défaut), ses bert_trainable_layers dernières couches ajustées.
-    multi_view = True : titre + abstract (abstract_length mots, 50 par défaut, ou tokens BERT, 64),
-    plus la catégorie si use_category, comme NAML ; avec BERT, les deux textes passent par le même BERT.
-    bert_cache = True (BERT, sans multi_view) : la sortie des couches figées est calculée une seule fois.
+    multi_view = True : le titre, plus l'abstract si use_abstract (abstract_length mots, 50 par défaut,
+    ou tokens BERT, 64), la catégorie si use_category et la sous-catégorie si use_subcategory, comme
+    NAML ; avec BERT, les deux textes passent par le même BERT.
+    bert_cache = True (BERT, sans la vue abstract) : la sortie des couches figées est calculée une seule fois.
     """
-    if bert_cache and (title_encoder != "bert" or multi_view):
-        raise ValueError("bert_cache ne marche qu'avec title_encoder='bert', sans multi_view")
+    if bert_cache and (title_encoder != "bert" or (multi_view and use_abstract)):
+        raise ValueError("bert_cache ne marche qu'avec title_encoder='bert', sans la vue abstract")
+    if multi_view and not (use_abstract or use_category or use_subcategory):
+        raise ValueError("multi_view : il faut au moins une vue en plus du titre")
 
     if title_encoder == "glove":
-        # 1. les mots de chaque titre (et de chaque abstract en multi-vues)
+        # 1. les mots de chaque titre (et de chaque abstract, s'il a sa vue)
         texts = news["title"]
-        if multi_view:
+        if multi_view and use_abstract:
             texts = pd.concat([news["title"], news["abstract"]])
         vocab = build_vocab(texts)
         title_words = encode_titles(news, news_index, vocab, title_length or GLOVE_TITLE_LENGTH)
@@ -403,10 +443,12 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
             return FastformerModel(title_words, news_encoder, dim, n_heads)
 
         # 4. multi-vues : l'abstract, avec son encodeur mais les mêmes vecteurs de mots
-        abstract_words = encode_titles(news, news_index, vocab, abstract_length or GLOVE_ABSTRACT_LENGTH,
-                                       column="abstract")
-        abstract_encoder = TitleEncoder(word_vectors, dim, n_heads, dropout)
-        abstract_encoder.embedding = news_encoder.embedding
+        abstract_encoder = None
+        if use_abstract:
+            abstract_words = encode_titles(news, news_index, vocab, abstract_length or GLOVE_ABSTRACT_LENGTH,
+                                           column="abstract")
+            abstract_encoder = TitleEncoder(word_vectors, dim, n_heads, dropout)
+            abstract_encoder.embedding = news_encoder.embedding
         pad_id = 0
 
     elif title_encoder == "bert":
@@ -425,22 +467,31 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
             return FastformerModel(title_words, news_encoder, dim, n_heads, bert_cache)
 
         # 3. multi-vues : l'abstract, avec son pooling mais le même BERT
-        abstract_words = encode_titles_bert(news, news_index, tokenizer,
-                                            abstract_length or BERT_ABSTRACT_LENGTH, column="abstract")
-        abstract_encoder = BertTitleEncoder(bert, dim, bert_trainable_layers, tokenizer.pad_token_id)
+        abstract_encoder = None
+        if use_abstract:
+            abstract_words = encode_titles_bert(news, news_index, tokenizer,
+                                                abstract_length or BERT_ABSTRACT_LENGTH, column="abstract")
+            abstract_encoder = BertTitleEncoder(bert, dim, bert_trainable_layers, tokenizer.pad_token_id)
         pad_id = tokenizer.pad_token_id
 
     else:
         raise ValueError(f"title_encoder inconnu : {title_encoder} (choix : glove, bert)")
 
-    # multi-vues : chaque ligne = titre | abstract (| catégorie), puis la fusion des vues
-    parts = [title_words, abstract_words]
+    # multi-vues : chaque ligne = titre | abstract | catégorie | sous-catégorie (les vues demandées), puis la fusion
+    parts = [title_words]
+    if use_abstract:
+        parts.append(abstract_words)
     n_categories = 0
     if use_category:
         categories, category_index = encode_categories(news, news_index)
         parts.append(categories[:, None])
         n_categories = len(category_index)
+    n_subcategories = 0
+    if use_subcategory:
+        subcategories, subcategory_index = encode_categories(news, news_index, column="subcategory")
+        parts.append(subcategories[:, None])
+        n_subcategories = len(subcategory_index)
     news_words = torch.cat(parts, dim=1)
     news_encoder = MultiViewEncoder(news_encoder, abstract_encoder, title_words.shape[1], dim,
-                                    n_categories, category_dim, pad_id)
-    return FastformerModel(news_words, news_encoder, dim, n_heads)
+                                    n_categories, category_dim, pad_id, n_subcategories)
+    return FastformerModel(news_words, news_encoder, dim, n_heads, bert_cache)

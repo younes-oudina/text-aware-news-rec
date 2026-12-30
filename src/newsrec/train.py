@@ -59,10 +59,13 @@ from newsrec.data.sampling import TrainDataset
 from newsrec.device import get_device, model_device, to_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
-from newsrec.models import MINILM_NAME, PopularityModel, SubcategoryModel, build_fastformer
+from newsrec.models import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, PopularityModel, SubcategoryModel,
+                            build_fastformer)
 
 MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view", "fastformer_minilm_frozen",
-          "fastformer_minilm", "fastformer_minilm_multi_view"]
+          "fastformer_minilm", "fastformer_minilm_multi_view_frozen", "fastformer_minilm_multi_view",
+          "fastformer_bert_frozen", "fastformer_bert",
+          "fastformer_roberta_frozen", "fastformer_roberta"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
 
@@ -226,9 +229,28 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
     if name == "fastformer_minilm":       # titres lus par MiniLM-L12 ; bert_name dans model_args le remplace
         model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, "bert_cache": True, **model_args}
         return build_fastformer(data.news, news_index, **model_args)
-    if name == "fastformer_minilm_multi_view":   # titre et abstract lus par MiniLM-L12, + catégorie
-        model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, **model_args}
+    if name == "fastformer_minilm_multi_view_frozen":   # titre (MiniLM figé) + catégorie + sous-catégorie
+        model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, "bert_trainable_layers": 0,
+                      "bert_cache": True, "use_abstract": False, "use_subcategory": True, **model_args}
         return build_fastformer(data.news, news_index, multi_view=True, **model_args)
+    if name == "fastformer_minilm_multi_view":   # les mêmes vues, avec les dernières couches de MiniLM ajustées
+        model_args = {"title_encoder": "bert", "bert_name": MINILM_NAME, "bert_cache": True,
+                      "use_abstract": False, "use_subcategory": True, **model_args}
+        return build_fastformer(data.news, news_index, multi_view=True, **model_args)
+    if name == "fastformer_bert_frozen":     # comme fastformer_minilm_frozen, avec BERT-base
+        model_args = {"title_encoder": "bert", "bert_name": BERT_NAME, "bert_trainable_layers": 0,
+                      "bert_cache": True, **model_args}
+        return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_bert":         # comme fastformer_minilm, avec BERT-base
+        model_args = {"title_encoder": "bert", "bert_name": BERT_NAME, "bert_cache": True, **model_args}
+        return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_roberta_frozen":   # comme fastformer_bert_frozen, avec RoBERTa-base
+        model_args = {"title_encoder": "bert", "bert_name": ROBERTA_NAME, "bert_trainable_layers": 0,
+                      "bert_cache": True, **model_args}
+        return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_roberta":      # comme fastformer_bert, avec RoBERTa-base
+        model_args = {"title_encoder": "bert", "bert_name": ROBERTA_NAME, "bert_cache": True, **model_args}
+        return build_fastformer(data.news, news_index, **model_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
 
 

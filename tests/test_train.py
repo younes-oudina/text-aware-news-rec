@@ -25,7 +25,8 @@ from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import PopularityModel, SubcategoryModel
-from newsrec.models.fastformer import MINILM_NAME, BertTitleEncoder, MultiViewEncoder
+from newsrec.models.fastformer import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, BertTitleEncoder,
+                                       MultiViewEncoder)
 from newsrec.train import (CONFIGS_DIR, MODELS, build_model, evaluate_run, find_run, fit, load_model,
                            main, param_groups, read_config, run_test, save_run, softmax_loss,
                            train_one_epoch)
@@ -858,16 +859,26 @@ def test_build_model_fastformer_minilm_bert_name_le_remplace(tmp_path, tiny_bert
     assert model.news_encoder.bert.config.hidden_size == 8
 
 
-def test_build_model_fastformer_minilm_multi_view_titre_et_abstract_par_minilm():
-    model = build_model("fastformer_minilm_multi_view", make_data(), NEWS_INDEX, title_length=6,
-                        abstract_length=7, dim=8, n_heads=2)
-    encoder = model.news_encoder
-    assert isinstance(encoder, MultiViewEncoder)
-    assert isinstance(encoder.title_encoder, BertTitleEncoder)
-    assert encoder.title_encoder.bert.config.hidden_size == 16          # le BERT minuscule, à la place de MiniLM
-    assert encoder.abstract_encoder.bert is encoder.title_encoder.bert   # un seul MiniLM pour les deux vues
-    assert encoder.use_category                                          # la vue catégorie, par défaut
-    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6 + 7 + 1)    # titre | abstract | catégorie
+def test_build_model_fastformer_minilm_multi_view_titre_categorie_sous_categorie():
+    for name, trained in [("fastformer_minilm_multi_view_frozen", False), ("fastformer_minilm_multi_view", True)]:
+        model = build_model(name, make_data(), NEWS_INDEX, title_length=6, dim=8, n_heads=2)
+        encoder = model.news_encoder
+        assert isinstance(encoder, MultiViewEncoder)
+        assert isinstance(encoder.title_encoder, BertTitleEncoder)
+        assert encoder.title_encoder.bert.config.hidden_size == 16      # le BERT minuscule, à la place de MiniLM
+        assert (encoder.use_abstract, encoder.use_category, encoder.use_subcategory) == (False, True, True)
+        assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6 + 1 + 1)   # titre | catégorie | sous-catégorie
+        assert model.bert_cache
+        assert any(p.requires_grad for p in encoder.title_encoder.bert.parameters()) == trained
+
+
+def test_param_groups_multi_view_les_categories_ont_le_lr_normal():
+    model = build_model("fastformer_minilm_multi_view", make_data(), NEWS_INDEX, dim=8, n_heads=2)
+    bert, others = param_groups(model, lr=1e-3, bert_lr=2e-5)
+    assert (bert["lr"], others["lr"]) == (2e-5, 1e-3)
+    bert_ids = {id(p) for p in model.news_encoder.title_encoder.bert.parameters()}
+    assert {id(p) for p in bert["params"]} == bert_ids
+    assert any(p is model.news_encoder.subcategory_embedding.weight for p in others["params"])
 
 
 def test_build_model_fastformer_minilm_frozen_minilm_fige_avec_cache():
@@ -973,7 +984,8 @@ def test_main_sans_init_from(monkeypatch, tmp_path):
 
 def test_fastformer_minilm_yaml_prend_minilm_l12():
     assert MINILM_NAME == "sentence-transformers/all-MiniLM-L12-v2"
-    for name in ["fastformer_minilm_frozen", "fastformer_minilm", "fastformer_minilm_multi_view"]:
+    for name in ["fastformer_minilm_frozen", "fastformer_minilm", "fastformer_minilm_multi_view_frozen",
+                 "fastformer_minilm_multi_view"]:
         settings = yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
         assert settings["model"] == name
         assert settings["model_args"]["bert_name"] == MINILM_NAME
@@ -985,3 +997,72 @@ def test_fastformer_minilm_yaml_prend_minilm_l12():
     assert tuned["model_args"]["bert_trainable_layers"] == 2
     assert tuned["init_from"] == "fastformer_minilm_frozen"
     assert tuned["bert_lr"] < tuned["lr"]
+
+
+@pytest.mark.parametrize("family, constant", [("bert", "BERT_NAME"), ("roberta", "ROBERTA_NAME")])
+def test_build_model_fastformer_bert_et_roberta_leur_modele_de_langue(monkeypatch, tmp_path, tiny_bert_dir,
+                                                                      family, constant):
+    # un autre modèle que MiniLM pour cette famille, pour voir lequel est chargé (hidden 8 et 16)
+    from transformers import AutoTokenizer, BertConfig, BertModel
+    other = tmp_path / "other"
+    AutoTokenizer.from_pretrained(tiny_bert_dir).save_pretrained(other)
+    BertModel(BertConfig(vocab_size=21, hidden_size=8, num_hidden_layers=3, num_attention_heads=2,
+                         intermediate_size=16, max_position_embeddings=64),
+              add_pooling_layer=False).save_pretrained(other)
+    monkeypatch.setattr(f"newsrec.train.{constant}", str(other))
+
+    frozen = build_model(f"fastformer_{family}_frozen", make_data(), NEWS_INDEX, dim=8, n_heads=2)
+    tuned = build_model(f"fastformer_{family}", make_data(), NEWS_INDEX, dim=8, n_heads=2)
+    minilm = build_model("fastformer_minilm", make_data(), NEWS_INDEX, dim=8, n_heads=2)
+    assert frozen.news_encoder.bert.config.hidden_size == tuned.news_encoder.bert.config.hidden_size == 8
+    assert minilm.news_encoder.bert.config.hidden_size == 16
+    assert frozen.bert_cache and tuned.bert_cache
+
+    trained = [any(p.requires_grad for p in layer.parameters()) for layer in tuned.news_encoder.bert.encoder.layer]
+    assert trained == [False, True, True]                                      # les 2 dernières couches
+    assert not any(p.requires_grad for p in frozen.news_encoder.bert.parameters())   # BERT figé
+
+
+@pytest.mark.parametrize("family", ["bert", "roberta", "minilm_multi_view"])
+def test_main_la_2e_etape_part_des_poids_de_la_1re(monkeypatch, tmp_path, family):
+    frozen = run_main(monkeypatch, tmp_path, "--model", f"fastformer_{family}_frozen", "--epochs", "1",
+                      "--lr", "0.1", "--batch-size", "8")[0]
+    starts = record_fit(monkeypatch)
+    run_main(monkeypatch, tmp_path, "--model", f"fastformer_{family}",
+             "--init-from", f"fastformer_{family}_frozen")
+    expected = torch.load(frozen / "model.pt")
+    assert all(torch.equal(starts[0][key], expected[key]) for key in expected)
+
+
+@pytest.mark.parametrize("family, name", [("bert", BERT_NAME), ("roberta", ROBERTA_NAME)])
+def test_yaml_bert_et_roberta_comme_minilm_sauf_le_modele_de_langue(family, name):
+    assert name == {"bert": "bert-base-uncased", "roberta": "roberta-base"}[family]
+    for step in ["_frozen", ""]:
+        bert, minilm = [yaml.safe_load((CONFIGS_DIR / f"fastformer_{f}{step}.yaml").read_text(encoding="utf-8"))
+                        for f in [family, "minilm"]]
+        assert bert["model"] == f"fastformer_{family}{step}"
+        assert bert["model_args"]["bert_name"] == name
+        if step == "":
+            assert bert.pop("init_from") == f"fastformer_{family}_frozen"
+            minilm.pop("init_from")
+
+        # tout le reste est pareil : l'écart entre les deux vient du modèle de langue
+        for settings in (bert, minilm):
+            settings.pop("model")
+            settings["model_args"].pop("bert_name")
+        assert bert == minilm
+
+
+def test_yaml_minilm_multi_view_comme_minilm_plus_les_deux_vues():
+    for step in ["_frozen", ""]:
+        multi, minilm = [yaml.safe_load((CONFIGS_DIR / f"{name}{step}.yaml").read_text(encoding="utf-8"))
+                         for name in ["fastformer_minilm_multi_view", "fastformer_minilm"]]
+        assert multi.pop("model") == f"fastformer_minilm_multi_view{step}"
+        minilm.pop("model")
+        if step == "":
+            assert multi.pop("init_from") == "fastformer_minilm_multi_view_frozen"
+            minilm.pop("init_from")
+        views = {key: multi["model_args"].pop(key) for key in
+                 ["use_abstract", "use_category", "use_subcategory", "category_dim"]}
+        assert views == {"use_abstract": False, "use_category": True, "use_subcategory": True, "category_dim": 100}
+        assert multi == minilm                               # l'écart entre les deux vient des vues

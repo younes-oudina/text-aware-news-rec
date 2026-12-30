@@ -28,10 +28,12 @@ def tiny_bert_dir(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def tiny_minilm(tiny_bert_dir):
-    """Dans tous les tests, le modèle fastformer_minilm charge le BERT minuscule au lieu de MiniLM
-    (130 Mo à télécharger). Un MonkeyPatch à part : monkeypatch.undo() dans un test ne l'enlève pas."""
+    """Dans tous les tests, les modèles fastformer_minilm, _bert et _roberta chargent le BERT minuscule
+    au lieu de MiniLM (130 Mo à télécharger), BERT-base (420 Mo) et RoBERTa-base (500 Mo). Un MonkeyPatch à part : monkeypatch.undo() dans un test ne l'enlève pas."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("newsrec.train.MINILM_NAME", str(tiny_bert_dir))
+        patch.setattr("newsrec.train.BERT_NAME", str(tiny_bert_dir))
+        patch.setattr("newsrec.train.ROBERTA_NAME", str(tiny_bert_dir))
         yield
 
 

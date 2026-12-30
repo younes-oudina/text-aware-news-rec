@@ -18,7 +18,13 @@
 #
 #   curl -LsSf https://astral.sh/uv/install.sh | sh    # uv, s'il n'est pas déjà installé
 #   bash scripts/download_data.sh                       # MIND-small dans data/small/
-#   bash scripts/train.sbatch --setup                   # .venv-gpu (PyTorch avec CUDA) et MiniLM
+#   bash scripts/train.sbatch --setup                   # .venv-gpu (PyTorch avec CUDA), MiniLM, BERT et RoBERTa
+#
+# Les mêmes deux étapes avec BERT-base : configs/fastformer_bert_frozen.yaml, puis fastformer_bert.yaml ;
+# avec RoBERTa-base : configs/fastformer_roberta_frozen.yaml, puis fastformer_roberta.yaml.
+# Si .venv-gpu existe déjà, télécharger seulement les modèles de langue, sans toucher à l'environnement :
+#
+#   bash scripts/train.sbatch --download
 #
 # --setup installe PyTorch 2.16, fait pour CUDA 13 : il faut un pilote NVIDIA 580 ou plus sur les nœuds GPU
 # (nvidia-smi l'affiche). Avec un pilote plus ancien : bash scripts/train.sbatch --setup cu126
@@ -44,6 +50,17 @@ if [ ! -f pyproject.toml ]; then
     exit 1
 fi
 
+# les modèles de langue dans le cache de Hugging Face : les jobs n'auront pas besoin d'internet
+download_models() {
+    .venv-gpu/bin/python -c "
+from transformers import AutoModel, AutoTokenizer
+from newsrec.models import BERT_NAME, MINILM_NAME, ROBERTA_NAME
+for name in [MINILM_NAME, BERT_NAME, ROBERTA_NAME]:
+    AutoTokenizer.from_pretrained(name)
+    AutoModel.from_pretrained(name)
+    print('téléchargé :', name)"
+}
+
 # --setup : l'environnement du cluster, une seule fois, sur le nœud de connexion
 if [ "${1:-}" = "--setup" ]; then
     uv venv --clear --python 3.12 .venv-gpu
@@ -57,13 +74,7 @@ if [ "${1:-}" = "--setup" ]; then
         uv pip install --python .venv-gpu/bin/python --no-sources -e .
     fi
     .venv-gpu/bin/python -c "import torch; print('torch', torch.__version__, '| CUDA', torch.version.cuda)"
-    # MiniLM dans le cache de Hugging Face dès maintenant : le job n'aura pas besoin d'internet
-    .venv-gpu/bin/python -c "
-from transformers import AutoModel, AutoTokenizer
-from newsrec.models.fastformer import MINILM_NAME
-AutoTokenizer.from_pretrained(MINILM_NAME)
-AutoModel.from_pretrained(MINILM_NAME)
-print('MiniLM téléchargé :', MINILM_NAME)"
+    download_models
     exit 0
 fi
 
@@ -72,7 +83,13 @@ if [ ! -x .venv-gpu/bin/python ]; then
     exit 1
 fi
 
-export HF_HUB_OFFLINE=1   # MiniLM est déjà dans le cache (--setup) : pas besoin d'internet
+# --download : seulement les modèles de langue, dans l'environnement qui existe déjà
+if [ "${1:-}" = "--download" ]; then
+    download_models
+    exit 0
+fi
+
+export HF_HUB_OFFLINE=1   # les modèles sont déjà dans le cache (--setup ou --download)
 echo "job ${SLURM_JOB_ID:-local} sur $(hostname), $(date)"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || echo "nvidia-smi introuvable"
 
