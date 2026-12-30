@@ -99,7 +99,7 @@ from newsrec.train import load_model
 model = load_model("results/subcategory_20261225-145519", data, news_index)
 ```
 
-**Notebook**: `notebooks/03_training.ipynb` runs the same loop step by step, compares the models on valid (then once on test, at the end) and saves each one in `results/` (`LOAD` reloads saved models to evaluate them without training); it also runs on Google Colab (link in its first cell), where the runs go to Google Drive.
+**Notebook**: `notebooks/03_training.ipynb` runs the same loop step by step, compares the models on valid (then once on test, at the end) and saves each one in `results/` (`LOAD` reloads saved models to evaluate them without training); it also runs on Google Colab or Kaggle (links in its first cell), where the runs go to Google Drive or to the notebook's output (`/kaggle/working/results`).
 
 **Models**: the code is in `src/newsrec/models/` (one file per model); trained models are in `results/<model>_<date>/model.pt`. To add one: write it in `src/newsrec/models/<name>.py`, export it in `models/__init__.py`, add it to `MODELS` and `build_model` in `train.py`, and write its settings in `configs/<name>.yaml`. It then shows up in notebook 03 and is checked by the tests common to all models (`tests/test_train.py`).
 
