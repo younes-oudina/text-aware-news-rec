@@ -416,8 +416,10 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
         tokenizer = AutoTokenizer.from_pretrained(bert_name)
         title_words = encode_titles_bert(news, news_index, tokenizer, title_length or BERT_TITLE_LENGTH)
 
-        # 2. BERT pré-entraîné, sans sa couche « pooler » (on fait notre propre pooling)
-        bert = AutoModel.from_pretrained(bert_name, add_pooling_layer=False)
+        # 2. BERT pré-entraîné, sans sa couche « pooler » (on fait notre propre pooling) ;
+        # use_kernels=False : sinon, sur GPU, transformers télécharge des « kernels » CUDA pour la GELU
+        # au passage en mode train, ce qui plante hors ligne (job SLURM) ; la GELU de PyTorch suffit
+        bert = AutoModel.from_pretrained(bert_name, add_pooling_layer=False, use_kernels=False)
         news_encoder = BertTitleEncoder(bert, dim, bert_trainable_layers, tokenizer.pad_token_id)
         if not multi_view:
             return FastformerModel(title_words, news_encoder, dim, n_heads, bert_cache)

@@ -435,6 +435,16 @@ def test_build_fastformer_avec_bert(tiny_bert_dir):
     assert torch.isfinite(scores).all()
 
 
+def test_build_fastformer_bert_sans_kernels_du_hub(tiny_bert_dir):
+    # avec les kernels, model.train() sur GPU les télécharge : plantage hors ligne (job SLURM)
+    for multi_view in (False, True):
+        model = bert_model(tiny_bert_dir, multi_view=multi_view)
+        encoder = model.news_encoder.title_encoder if multi_view else model.news_encoder
+        assert encoder.bert.use_kernels is False
+        model.train()
+        assert encoder.bert.use_kernels is False
+
+
 def test_model_bert_apprend_avec_fit_sans_toucher_aux_couches_figees(tiny_bert_dir):
     model = bert_model(tiny_bert_dir, bert_trainable_layers=1)
     layers = model.news_encoder.bert.encoder.layer
