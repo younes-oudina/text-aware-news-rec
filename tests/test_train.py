@@ -1207,11 +1207,13 @@ def test_main_hybrid_interrompu_puis_resume(monkeypatch, tmp_path):
         assert torch.equal(a[key], b[key])                               # comme sans coupure
 
 
-def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages():
-    hybrid = yaml.safe_load((CONFIGS_DIR / "hybrid.yaml").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("name, expected", [("hybrid", "fastformer_minilm_multi_view"),
+                                            ("hybrid_roberta", "fastformer_roberta_multi_view")])
+def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages(name, expected):
+    hybrid = yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
     args = hybrid["model_args"]
     text_model = args.pop("text_model")
-    assert hybrid["init_from"] == text_model == "fastformer_minilm_multi_view"
+    assert hybrid["init_from"] == text_model == expected
     text = yaml.safe_load((CONFIGS_DIR / f"{text_model}.yaml").read_text(encoding="utf-8"))
     assert hybrid["max_history"] == text["max_history"]
     popularity = {key: args.pop(key) for key in ["gate_shown", "memory_hours", "delay_hours"]}

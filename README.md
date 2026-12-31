@@ -74,13 +74,14 @@ uv run train --config configs/fastformer_roberta.yaml   # RoBERTa-base (pre-trai
 uv run train --config configs/fastformer_roberta_multi_view.yaml   # RoBERTa-base + category + subcategory (no abstract), in one step too
 uv run train --config configs/fastformer_roberta_frozen.yaml   # RoBERTa-base frozen (optional)
 uv run train --config configs/hybrid.yaml               # the trained fastformer_minilm_multi_view + recent popularity (about 10 minutes on the CPU)
+uv run train --config configs/hybrid_roberta.yaml       # the same with the trained fastformer_roberta_multi_view (GPU advised)
 uv run train --device cpu                               # force the CPU (default: auto = GPU if there is one)
 uv run train --help                                     # all options
 ```
 
 **GPU**: `uv sync` installs the CPU version of PyTorch (`[tool.uv.sources]` in `pyproject.toml`). On a machine with an NVIDIA GPU, remove the `torch = …` line of `[tool.uv.sources]`, then run `uv sync` again: PyPI's PyTorch for Linux includes CUDA, and `--device auto` then uses the GPU.
 
-**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_multi_view.yaml`, `fastformer_minilm_frozen.yaml`, `fastformer_minilm.yaml`, `fastformer_minilm_multi_view_frozen.yaml`, `fastformer_minilm_multi_view.yaml`, `fastformer_bert_frozen.yaml`, `fastformer_bert.yaml`, `fastformer_roberta_frozen.yaml`, `fastformer_roberta.yaml`, `fastformer_roberta_multi_view.yaml`, `hybrid.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
+**Settings**: one YAML file per model in `configs/` (`popularity.yaml`, `subcategory.yaml`, `fastformer.yaml`, `fastformer_multi_view.yaml`, `fastformer_minilm_frozen.yaml`, `fastformer_minilm.yaml`, `fastformer_minilm_multi_view_frozen.yaml`, `fastformer_minilm_multi_view.yaml`, `fastformer_bert_frozen.yaml`, `fastformer_bert.yaml`, `fastformer_roberta_frozen.yaml`, `fastformer_roberta.yaml`, `fastformer_roberta_multi_view.yaml`, `hybrid.yaml`, `hybrid_roberta.yaml`); a typed option overrides the file, e.g. `--config configs/subcategory.yaml --epochs 1`.
 
 **Early stopping**: `--patience 2` (also `patience:` in the YAML files) stops after 2 epochs in a row without a better valid AUC; the best epoch is kept.
 

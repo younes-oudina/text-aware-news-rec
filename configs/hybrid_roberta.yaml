@@ -1,0 +1,35 @@
+# Modèle hybride avec RoBERTa, texte + popularité récente : uv run train --config configs/hybrid_roberta.yaml
+# Score = a × texte + g × (b × popularité + c), avec la porte g = affichages / (affichages + 100) : un article
+# tout nouveau est jugé sur son texte seul, un article déjà beaucoup affiché aussi sur ses clics récents.
+# Les mêmes réglages que hybrid.yaml, sauf le texte : le dernier lancement de fastformer_roberta_multi_view, figé.
+# Partir d'une autre graine de RoBERTa : --init-from <son dossier dans results/>.
+# Seuls les 3 poids a, b et c sont appris, sur valid (pourquoi : voir hybrid.yaml).
+# Environ 40 minutes sur le CPU, dont 30 pour lire les articles une fois avec RoBERTa : un GPU est conseillé.
+model: hybrid
+init_from: fastformer_roberta_multi_view   # son dernier lancement terminé (ou un dossier précis de results/)
+epochs: 3
+batch_size: 128
+lr: 0.003           # 3 poids seulement : ils sont trouvés dès la 1re époque
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:
+  # la popularité et la porte
+  gate_shown: 100                # nombre d'affichages qui ouvre la porte à moitié (g = 0,5)
+  memory_hours: 3                # mémoire du taux de clic récent : une impression vieille de 3 h compte pour 0,37
+  delay_hours: 0.5               # un clic n'est connu que 30 minutes après l'affichage
+  # le modèle de texte et ses réglages, les mêmes que dans configs/fastformer_roberta_multi_view.yaml
+  text_model: fastformer_roberta_multi_view
+  bert_name: roberta-base
+  bert_trainable_layers: 2
+  bert_cache: false              # chaque article n'est lu qu'une fois : pas besoin du cache
+  title_length: 32
+  use_abstract: false
+  use_category: true
+  use_subcategory: true
+  category_dim: 100
+  dim: 256
+  n_heads: 16

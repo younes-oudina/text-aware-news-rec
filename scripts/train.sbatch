@@ -23,7 +23,8 @@
 # Les mêmes deux étapes avec BERT-base : configs/fastformer_bert_frozen.yaml, puis fastformer_bert.yaml ;
 # avec RoBERTa-base, une seule étape : configs/fastformer_roberta.yaml (titre seul) ou
 # configs/fastformer_roberta_multi_view.yaml (titre + catégorie + sous-catégorie).
-# Texte + popularité récente, une fois fastformer_minilm_multi_view entraîné : configs/hybrid.yaml.
+# Texte + popularité récente, une fois fastformer_minilm_multi_view entraîné : configs/hybrid.yaml ;
+# avec RoBERTa, une fois fastformer_roberta_multi_view entraîné : configs/hybrid_roberta.yaml.
 # Si .venv-gpu existe déjà, télécharger seulement les modèles de langue, sans toucher à l'environnement :
 #
 #   bash scripts/train.sbatch --download
