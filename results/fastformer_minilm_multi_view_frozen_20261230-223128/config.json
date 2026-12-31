@@ -1,0 +1,30 @@
+{
+  "model": "fastformer_minilm_multi_view_frozen",
+  "epochs": 20,
+  "batch_size": 128,
+  "lr": 0.0001,
+  "bert_lr": null,
+  "init_from": null,
+  "n_negatives": 4,
+  "patience": 3,
+  "weight_decay": 0.0,
+  "mind": "small",
+  "max_history": 50,
+  "sample_frac": 1.0,
+  "seed": 0,
+  "device": "cuda",
+  "test": true,
+  "model_args": {
+    "bert_name": "sentence-transformers/all-MiniLM-L12-v2",
+    "bert_trainable_layers": 0,
+    "bert_cache": true,
+    "title_length": 32,
+    "use_abstract": false,
+    "use_category": true,
+    "use_subcategory": true,
+    "category_dim": 100,
+    "dim": 256,
+    "n_heads": 16
+  },
+  "date": "2026-12-30T22:31:28"
+}
