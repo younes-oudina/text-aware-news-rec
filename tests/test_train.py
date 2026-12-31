@@ -22,13 +22,13 @@ import newsrec.train
 from newsrec.data.mind import MIND_DIRS, MindData
 from newsrec.data.sampling import TrainDataset
 from newsrec.device import model_device
-from newsrec.evaluate import evaluate_model, train_clicks
+from newsrec.evaluate import evaluate_model, model_scores, train_clicks
 from newsrec.metrics import METRICS
-from newsrec.models import PopularityModel, SubcategoryModel
+from newsrec.models import HybridModel, PopularityModel, SubcategoryModel
 from newsrec.models.fastformer import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, BertTitleEncoder,
                                        MultiViewEncoder)
-from newsrec.train import (CONFIGS_DIR, MODELS, build_model, evaluate_run, find_run, fit, load_model,
-                           main, param_groups, read_config, run_test, save_run, softmax_loss,
+from newsrec.train import (CONFIGS_DIR, MODELS, build_model, data_for_model, evaluate_run, find_run, fit,
+                           load_model, main, param_groups, read_config, run_test, save_run, softmax_loss,
                            train_one_epoch)
 
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
@@ -43,7 +43,7 @@ def make_behaviors(n, seed=0):
         rows.append({
             "impression_id": i,
             "user_id": f"U{i % 3}",
-            "time": pd.Timestamp("2019-11-14"),
+            "time": pd.Timestamp("2019-11-14") + pd.Timedelta(hours=i),   # une impression par heure
             "history": ["N2", "N3"],
             "candidates": candidates,
             "labels": [int(c == "N1") for c in candidates],
@@ -664,6 +664,14 @@ def test_main_resume_garde_les_reglages_du_modele(monkeypatch, tmp_path):
 CONFIG_FILES = [path for path in sorted(CONFIGS_DIR.glob("*.yaml")) if path.read_text().strip()]
 
 
+def save_text_run(run_dir, name, model_args):
+    """Un lancement du modèle de texte `name`, avec les réglages qu'un modèle hybride a pour lui."""
+    text_args = {key: value for key, value in model_args.items()
+                 if key not in ["text_model", "gate_shown", "memory_hours", "delay_hours"]}
+    model = build_model(name, make_data(), NEWS_INDEX, **text_args)
+    return save_run(run_dir, {"model": name, "model_args": text_args}, model)
+
+
 @pytest.mark.parametrize("path", CONFIG_FILES, ids=lambda path: path.name)
 def test_les_fichiers_de_configs_sont_valides(monkeypatch, tmp_path, tiny_bert_dir, path):
     settings = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -676,7 +684,10 @@ def test_les_fichiers_de_configs_sont_valides(monkeypatch, tmp_path, tiny_bert_d
         model_args["glove_path"] = None
     if "bert_name" in model_args:
         model_args["bert_name"] = str(tiny_bert_dir)
-    settings.pop("init_from", None)          # pas de lancement précédent dans tmp_path (voir les tests d'init_from)
+    init_from = settings.pop("init_from", None)   # pas de lancement précédent dans tmp_path (voir les tests d'init_from)
+    if settings["model"] == "hybrid":             # sauf pour hybrid, qui part toujours d'un modèle de texte
+        save_text_run(tmp_path / "text", init_from, model_args)
+        settings["init_from"] = str(tmp_path / "text")
     light = tmp_path / path.name
     light.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
@@ -788,14 +799,16 @@ def contract_batch():
     """2 impressions : un historique avec du padding et un historique vide ; 3 candidats, dont un 0."""
     history = torch.tensor([[2, 3, 0], [0, 0, 0]])
     candidates = torch.tensor([[1, 4, 5], [6, 2, 0]])
-    return history, history != 0, candidates
+    return {"history": history, "history_mask": history != 0, "candidates": candidates,
+            "popularity": torch.tensor([[0.5, -1.0, 0.0], [2.0, 0.1, 0.0]]),      # pour le modèle hybride
+            "times_shown": torch.tensor([[3.0, 100.0, 0.0], [20.0, 0.0, 0.0]])}
 
 
 @pytest.mark.parametrize("name", MODELS)
 def test_modele_un_score_fini_par_candidat(name):
     model = build_model(name, make_data(), NEWS_INDEX).eval()
     with torch.no_grad():
-        scores = model(*contract_batch())
+        scores = model_scores(model, contract_batch())
     assert scores.shape == (2, 3)
     assert torch.isfinite(scores).all()
 
@@ -804,7 +817,7 @@ def test_modele_un_score_fini_par_candidat(name):
 def test_modele_memes_scores_en_mode_evaluation(name):
     model = build_model(name, make_data(), NEWS_INDEX).eval()
     with torch.no_grad():
-        assert torch.equal(model(*contract_batch()), model(*contract_batch()))
+        assert torch.equal(model_scores(model, contract_batch()), model_scores(model, contract_batch()))
 
 
 @pytest.mark.parametrize("name", MODELS)
@@ -812,6 +825,7 @@ def test_modele_entraine_evalue_puis_recharge(name, tmp_path):
     data = make_data()
     torch.manual_seed(0)
     model = build_model(name, data, NEWS_INDEX)
+    data = data_for_model(model, data, NEWS_INDEX)            # la popularité, pour le modèle hybride
     if len(list(model.parameters())) > 0:                     # une référence n'a rien à entraîner
         history = fit(model, data.train, data.valid, NEWS_INDEX, epochs=1, batch_size=8, lr=0.1,
                       verbose=False)
@@ -1101,3 +1115,106 @@ def test_yaml_roberta_multi_view_comme_minilm_multi_view_sauf_le_modele_de_langu
         settings.pop("model")
         settings["model_args"].pop("bert_name")
     assert roberta == minilm                                 # l'écart entre les deux vient du modèle de langue
+
+
+# --- le modèle hybride : texte (figé) + popularité, avec une porte -----------------------------
+
+TEXT_ARGS = {"word_dim": 12, "dim": 8, "n_heads": 2}      # un petit Fastformer comme modèle de texte
+
+
+def hybrid_config(tmp_path, **settings):
+    """Un petit hybrid.yaml, avec fastformer comme modèle de texte."""
+    settings = {"model": "hybrid", "epochs": 2, "lr": 0.1, "batch_size": 8,
+                "model_args": {"text_model": "fastformer", "gate_shown": 5, "memory_hours": 6,
+                               "delay_hours": 1, **TEXT_ARGS}, **settings}
+    return write_config(tmp_path / "hybrid.yaml", yaml.safe_dump(settings))
+
+
+def run_hybrid(monkeypatch, tmp_path, *options, **settings):
+    """Un lancement de fastformer, puis un lancement de hybrid qui part de lui ; les deux dossiers."""
+    torch.manual_seed(123)      # pas la graine de main (0) : le texte doit venir du fichier, pas d'un tirage identique
+    text_run = save_run(tmp_path / "runs" / "fastformer_20270101-000000",
+                        {"model": "fastformer", "model_args": TEXT_ARGS},
+                        build_model("fastformer", make_data(), NEWS_INDEX, **TEXT_ARGS))
+    runs = run_main(monkeypatch, tmp_path / "runs", "--config", str(hybrid_config(tmp_path, **settings)),
+                    "--init-from", "fastformer", *options)
+    return text_run, [run for run in runs if run.name.startswith("hybrid_")][0]
+
+
+def test_main_hybrid_garde_le_texte_et_apprend_trois_poids(monkeypatch, tmp_path):
+    text_run, run_dir = run_hybrid(monkeypatch, tmp_path)
+    config = read_run_config(run_dir)
+    assert config["init_from"] == text_run.name
+    assert config["model_args"]["memory_hours"] == 6                     # les réglages de la popularité aussi
+
+    text = torch.load(text_run / "model.pt")
+    hybrid = torch.load(run_dir / "model.pt")
+    assert set(hybrid) == {f"text_model.{key}" for key in text} | {"text_weight", "popularity_weight", "bias"}
+    for key, value in text.items():
+        assert torch.equal(hybrid[f"text_model.{key}"], value)           # le texte n'a pas bougé
+    assert hybrid["popularity_weight"] != 0                              # la popularité, si
+
+
+def test_main_hybrid_apprend_sur_valid_les_autres_modeles_sur_le_train(monkeypatch, tmp_path):
+    received = []
+
+    def fake_fit(model, train, valid, *args, **kwargs):
+        received.append((len(train), len(valid)))
+        return pd.DataFrame({"loss": [1.0], "AUC": [0.5]}, index=pd.Index([1], name="epoch"))
+
+    monkeypatch.setattr("newsrec.train.fit", fake_fit)
+    run_hybrid(monkeypatch, tmp_path)
+    run_main(monkeypatch, tmp_path / "autre", "--model", "subcategory")
+    assert received == [(10, 10), (20, 10)]                              # make_data : 20 impressions de train, 10 de valid
+
+
+def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path):
+    _, run_dir = run_hybrid(monkeypatch, tmp_path, "--test")
+    valid = pd.read_csv(run_dir / "valid.csv", index_col=0)
+    expected = pd.read_csv(run_dir / "test.csv", index_col=0)
+
+    data = make_data()
+    model = load_model(run_dir, data, NEWS_INDEX)
+    assert isinstance(model, HybridModel)
+    assert (model.gate_shown, model.memory_hours, model.delay_hours) == (5, 6, 1)
+    data = data_for_model(model, data, NEWS_INDEX)
+    again = evaluate_model(model, data.valid, NEWS_INDEX, train_clicks(data.train), desc=None)
+    assert again["AUC"].tolist() == pytest.approx(valid["AUC"].tolist(), nan_ok=True)
+
+    (run_dir / "test.csv").unlink()
+    run_test_command(monkeypatch, tmp_path / "runs", "hybrid")           # uv run test hybrid ajoute la popularité
+    pd.testing.assert_frame_equal(pd.read_csv(run_dir / "test.csv", index_col=0), expected)
+
+
+def test_main_hybrid_sans_init_from_message_clair(monkeypatch, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path / "runs", "--config", str(hybrid_config(tmp_path)))
+    assert "--init-from" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()                              # rien n'a été lancé
+
+
+def test_main_hybrid_interrompu_puis_resume(monkeypatch, tmp_path):
+    _, complete = run_hybrid(monkeypatch, tmp_path / "complet", epochs=3)
+    cut_at_evaluation(monkeypatch, 2)                                    # coupé pendant l'époque 2
+    with pytest.raises(SystemExit):
+        run_hybrid(monkeypatch, tmp_path / "coupe", epochs=3)
+    run_dir = [run for run in (tmp_path / "coupe" / "runs").iterdir() if run.name.startswith("hybrid_")][0]
+    monkeypatch.undo()
+    run_main(monkeypatch, tmp_path / "coupe" / "runs", "--resume", str(run_dir))
+
+    a, b = torch.load(complete / "model.pt"), torch.load(run_dir / "model.pt")
+    for key in ["text_weight", "popularity_weight", "bias"]:
+        assert torch.equal(a[key], b[key])                               # comme sans coupure
+
+
+def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages():
+    hybrid = yaml.safe_load((CONFIGS_DIR / "hybrid.yaml").read_text(encoding="utf-8"))
+    args = hybrid["model_args"]
+    text_model = args.pop("text_model")
+    assert hybrid["init_from"] == text_model == "fastformer_minilm_multi_view"
+    text = yaml.safe_load((CONFIGS_DIR / f"{text_model}.yaml").read_text(encoding="utf-8"))
+    assert hybrid["max_history"] == text["max_history"]
+    popularity = {key: args.pop(key) for key in ["gate_shown", "memory_hours", "delay_hours"]}
+    assert popularity == {"gate_shown": 100, "memory_hours": 3, "delay_hours": 0.5}
+    assert args.pop("bert_cache") is False and text["model_args"].pop("bert_cache") is True
+    assert args == text["model_args"]                                    # sinon, ses poids ne se rechargent pas

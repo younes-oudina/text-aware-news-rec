@@ -22,6 +22,9 @@ batch. Chaque candidat est noté séparément, donc sa position ne renseigne pas
 
 Le tirage utilise le générateur de PyTorch : `torch.manual_seed(...)` rend l'entraînement
 reproductible, y compris avec plusieurs workers dans le DataLoader (à nombre fixé).
+
+Si les données ont les colonnes popularity et times_shown (data/popularity.py, pour le modèle hybride),
+le batch les a aussi : (128, 5), un nombre par candidat, dans le même ordre que candidates.
 """
 
 from __future__ import annotations
@@ -30,6 +33,8 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
+
+from newsrec.data.popularity import POPULARITY_COLUMNS
 
 
 def pad(ids: np.ndarray, length: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -75,6 +80,18 @@ class TrainDataset(Dataset):
                 clicks.extend((row, positive) for positive in candidates[labels == 1])
         self.clicks = np.array(clicks, dtype=np.int64).reshape(-1, 2)
 
+        # modèle hybride : popularity et times_shown, rangées comme self.clicks et self.negatives
+        self.extra = {}
+        for key in POPULARITY_COLUMNS:
+            if key in behaviors:
+                positives, negatives = [], []
+                for values, labels in zip(behaviors[key], behaviors["labels"]):
+                    labels = np.asarray(labels)
+                    negatives.append(values[labels == 0])
+                    if (labels == 0).any():
+                        positives.extend(values[labels == 1])
+                self.extra[key] = (positives, negatives)
+
     def __len__(self) -> int:
         return len(self.clicks)
 
@@ -87,4 +104,9 @@ class TrainDataset(Dataset):
             pick = torch.randint(len(negatives), (self.n_negatives,))
         candidates = torch.as_tensor(np.concatenate([[positive], negatives[pick.numpy()]]))
         history, history_mask = pad(self.histories[row], self.history_length)
-        return {"history": history, "history_mask": history_mask, "candidates": candidates}
+        item = {"history": history, "history_mask": history_mask, "candidates": candidates}
+
+        for key, (pos_values, neg_values) in self.extra.items():   # les mêmes candidats, dans le même ordre
+            values = np.concatenate([[pos_values[i]], neg_values[row][pick.numpy()]])
+            item[key] = torch.as_tensor(values, dtype=torch.float32)
+        return item

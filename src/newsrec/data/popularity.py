@@ -1,0 +1,90 @@
+"""Popularité récente des candidats : ce que l'on sait de leurs clics au moment où ils sont affichés.
+
+Pour chaque candidat d'une impression affichée à l'instant t, deux nombres :
+
+    popularity    log(son taux de clic récent / le taux de clic moyen du train) : 0 pour un article
+                  moyen, > 0 s'il est plus cliqué que la moyenne en ce moment, < 0 s'il l'est moins
+    times_shown   le nombre de fois qu'il a déjà été affiché depuis le début du train : 0 pour un article
+                  tout nouveau, dont on ne connaît que le texte
+
+Rien ne vient du futur : au temps t, on ne connaît que les impressions affichées plus de 30 minutes avant
+(DELAY_HOURS), le temps qu'un clic arrive. Et le taux récent oublie vite : une impression vieille de
+3 heures (MEMORY_HOURS) compte pour exp(-1) = 0,37, une impression vieille de 9 heures pour 0,05.
+
+    data = load_mind()
+    news_index = build_news_index(data.news)
+    data = add_popularity(data, news_index)
+    data.valid["popularity"][0]    # un nombre par candidat, dans le même ordre que data.valid["candidates"][0]
+    data.valid["times_shown"][0]
+
+C'est ce qu'il faut en plus au modèle hybride (models/hybrid.py) ; uv run train et uv run test l'ajoutent
+eux-mêmes.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from newsrec.data.mind import MindData
+
+POPULARITY_COLUMNS = ["popularity", "times_shown"]    # les colonnes ajoutées : un nombre par candidat
+MEMORY_HOURS = 3.0    # mémoire du taux récent : plus elle est courte, plus vite les vieux clics sont oubliés
+DELAY_HOURS = 0.5     # un clic n'est connu que 30 minutes après l'affichage
+SMOOTHING = 20        # affichages fictifs au taux moyen : un article peu affiché reste près de la moyenne
+
+
+def add_popularity(data: MindData, news_index: dict[str, int], memory_hours: float = MEMORY_HOURS,
+                   delay_hours: float = DELAY_HOURS, smoothing: float = SMOOTHING) -> MindData:
+    """Les mêmes données, avec les colonnes popularity et times_shown dans train, valid et test."""
+    memory = memory_hours * 3600    # en secondes, comme les instants
+    delay = delay_hours * 3600
+
+    # 1. toutes les impressions à la suite : train, puis valid, puis test
+    frames = {name: getattr(data, name) for name in ("train", "valid", "test")
+              if getattr(data, name) is not None}
+    times = np.concatenate([df["time"].to_numpy() for df in frames.values()])
+    seconds = (times - times.min()) / np.timedelta64(1, "s")
+    candidates = []
+    labels = []
+    for df in frames.values():
+        candidates += [np.array([news_index[n] for n in ids]) for ids in df["candidates"]]
+        labels += [np.array(y) for y in df["labels"]]
+    mean_rate = np.concatenate(labels[:len(data.train)]).mean()   # clics / affichages dans le train (4 % dans MIND)
+
+    # 2. on parcourt les impressions dans l'ordre du temps, avec un compteur par article
+    n = len(news_index) + 1
+    shown = np.zeros(n)      # affichages récents (les vieux comptent de moins en moins)
+    clicked = np.zeros(n)    # clics récents, comptés de la même façon
+    total = np.zeros(n)      # tous les affichages depuis le début, sans oubli
+    last = np.zeros(n)       # instant de la dernière mise à jour de shown et clicked
+
+    order = np.argsort(seconds, kind="stable")
+    popularity = [None] * len(order)
+    times_shown = [None] * len(order)
+    known = 0                # les `known` premières impressions sont déjà dans les compteurs
+    for i in order:
+        # a. on ajoute aux compteurs les impressions devenues assez vieilles pour que leurs clics soient connus
+        while seconds[order[known]] < seconds[i] - delay:
+            j = order[known]
+            ids = candidates[j]
+            decay = np.exp(-(seconds[j] - last[ids]) / memory)
+            shown[ids] = shown[ids] * decay + 1
+            clicked[ids] = clicked[ids] * decay + labels[j]
+            total[ids] += 1
+            last[ids] = seconds[j]
+            known += 1
+
+        # b. on lit les compteurs des candidats de cette impression, à son instant
+        ids = candidates[i]
+        decay = np.exp(-(seconds[i] - last[ids]) / memory)
+        rate = (clicked[ids] * decay + smoothing * mean_rate) / (shown[ids] * decay + smoothing)
+        popularity[i] = np.log(rate / mean_rate).astype(np.float32)
+        times_shown[i] = total[ids].astype(np.float32)
+
+    # 3. les deux colonnes, rangées dans leur ensemble
+    start = 0
+    for name, df in frames.items():
+        end = start + len(df)
+        frames[name] = df.assign(popularity=popularity[start:end], times_shown=times_shown[start:end])
+        start = end
+    return data._replace(**frames)

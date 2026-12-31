@@ -1,7 +1,8 @@
 """Évaluation d'un modèle sur valid ou test : AUC, MRR, nDCG@5, nDCG@10, en tout et par groupe.
 
 Pas de négatifs tirés : un exemple = une impression avec TOUS ses candidats.
-Le modèle s'appelle comme à l'entraînement : model(history, history_mask, candidates) -> (B, C).
+Le modèle s'appelle comme à l'entraînement, par model_scores : model(history, history_mask, candidates)
+-> (B, C), avec en plus popularity et times_shown pour le modèle hybride.
 
     clicks = train_clicks(data.train)
     evaluate_model(model, data.valid, news_index, clicks)
@@ -17,6 +18,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm   # texte dans le terminal, barre graphique dans un notebook (Colab, Jupyter)
 
 from newsrec.data.mind import to_long
+from newsrec.data.popularity import POPULARITY_COLUMNS
 from newsrec.data.sampling import pad
 from newsrec.device import model_device, to_device
 from newsrec.metrics import evaluate, evaluate_by_group
@@ -24,6 +26,8 @@ from newsrec.metrics import evaluate, evaluate_by_group
 # Groupes de popularité (clics dans le train), comme dans le notebook 01
 BINS = [-1, 0, 5, 20, 100, np.inf]
 GROUPS = ["0", "1–5", "6–20", "21–100", "> 100"]
+
+MODEL_INPUTS = ["history", "history_mask", "candidates"]   # ce que reçoit un modèle, sauf s'il a sa liste (inputs)
 
 
 class EvalDataset(Dataset):
@@ -37,6 +41,8 @@ class EvalDataset(Dataset):
         self.histories = [to_idx(h) for h in behaviors["history"]]
         self.candidates = [to_idx(c) for c in behaviors["candidates"]]
         self.labels = [np.array(y, dtype=np.int64) for y in behaviors["labels"]]
+        # popularity et times_shown, si elles sont dans les données (modèle hybride)
+        self.extra = {key: list(behaviors[key]) for key in POPULARITY_COLUMNS if key in behaviors}
 
         # par défaut : la taille du plus long historique (comme TrainDataset)
         if history_length is None:
@@ -50,8 +56,11 @@ class EvalDataset(Dataset):
         history, history_mask = pad(self.histories[i], self.history_length)
         candidates = torch.as_tensor(self.candidates[i])
         labels = torch.as_tensor(self.labels[i])
-        return {"history": history, "history_mask": history_mask,
+        item = {"history": history, "history_mask": history_mask,
                 "candidates": candidates, "labels": labels}
+        for key, values in self.extra.items():
+            item[key] = torch.as_tensor(values[i])
+        return item
 
 
 def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
@@ -66,13 +75,28 @@ def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         candidates[b, :n] = item["candidates"]
         labels[b, :n] = item["labels"]
 
-    return {
+    result = {
         "history": torch.stack([item["history"] for item in batch]),             # (B, L)
         "history_mask": torch.stack([item["history_mask"] for item in batch]),   # (B, L)
         "candidates": candidates,                                                # (B, C)
         "candidates_mask": candidates != 0,      # (B, C) les articles sont numérotés à partir de 1
         "labels": labels,                                                        # (B, C)
     }
+    for key in POPULARITY_COLUMNS:               # (B, C) pour le modèle hybride, complétés par des 0
+        if key in batch[0]:
+            result[key] = torch.zeros(B, C)
+            for b, item in enumerate(batch):
+                result[key][b, :len(item[key])] = item[key]
+    return result
+
+
+def model_scores(model: nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Les scores du modèle pour un batch, (B, C) : le modèle reçoit ses entrées (model.inputs s'il en a une liste)."""
+    keys = getattr(model, "inputs", MODEL_INPUTS)
+    for key in keys:
+        if key not in batch:
+            raise ValueError(f"il manque {key} dans les données : data = add_popularity(data, news_index)")
+    return model(*[batch[key] for key in keys])
 
 
 def score_impressions(model: nn.Module, behaviors: pd.DataFrame, news_index: dict[str, int],
@@ -90,7 +114,7 @@ def score_impressions(model: nn.Module, behaviors: pd.DataFrame, news_index: dic
     with torch.no_grad():
         for batch in loader:
             inputs = to_device(batch, device)
-            s = model(inputs["history"], inputs["history_mask"], inputs["candidates"]).cpu()   # (B, C)
+            s = model_scores(model, inputs).cpu()        # (B, C)
             scores.append(s[batch["candidates_mask"]])   # on retire le padding, ligne par ligne
             if bar is not None:
                 bar.update(len(s))                         # barre de progression : B impressions de plus

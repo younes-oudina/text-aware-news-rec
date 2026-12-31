@@ -36,6 +36,8 @@ from newsrec.evaluate import score_impressions
 from newsrec.train import RESULTS_DIR, find_run, load_model, short
 
 CODABENCH = "https://www.codabench.org/competitions/13967/"
+NO_HYBRID = ("le modèle hybride a besoin des clics reçus par chaque article juste avant l'affichage, et le test "
+             "officiel les cache : envoyer plutôt son modèle de texte")
 
 
 def ranks(scores) -> np.ndarray:
@@ -88,6 +90,8 @@ def predict_run(run_dir: str | Path, data: MindData, news_index: dict[str, int],
 
     with open(run_dir / "config.json", encoding="utf-8") as f:
         config = json.load(f)
+    if config["model"] == "hybrid":
+        raise ValueError(NO_HYBRID)
     model = load_model(run_dir, data, news_index).to(device)
 
     out_path = run_dir / "prediction.zip"
@@ -117,6 +121,8 @@ def main():
     if mind != "large":
         parser.error(f"{short(run_dir)} a été entraîné sur MIND-{mind} : le test officiel est celui de "
                      f"MIND-large (uv run train --mind large)")
+    if config["model"] == "hybrid":
+        parser.error(NO_HYBRID)
     print(f"lancement : {short(run_dir)}")
 
     # 1. les données du lancement : il faut ses articles et son train pour recréer le modèle

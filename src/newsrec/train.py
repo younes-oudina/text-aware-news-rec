@@ -1,6 +1,7 @@
 """Entraînement d'un modèle sur le train, avec suivi sur valid après chaque époque.
 
-La même boucle sert à tous les modèles : model(history, history_mask, candidates) -> (B, C).
+La même boucle sert à tous les modèles : model(history, history_mask, candidates) -> (B, C), avec en plus
+la popularité des candidats pour le modèle hybride (model_scores, dans evaluate.py).
 
     torch.manual_seed(0)
     model = ...
@@ -17,6 +18,7 @@ Ou avec les réglages d'un fichier de configs/ (une option tapée remplace celle
 Sur le GPU s'il y en a un (défaut : --device auto), ou en le forçant : --device cpu, --device cuda.
 Arrêt anticipé après 2 époques de suite sans meilleure AUC sur valid : --patience 2.
 Un pas plus petit pour BERT : --bert-lr 2e-5 ; partir des poids d'un lancement : --init-from <dossier ou modèle>.
+Le modèle hybride part toujours d'un modèle de texte déjà entraîné : --config configs/hybrid.yaml.
 Sur MIND-small par défaut ; sur MIND-large en option (bash scripts/download_data.sh large) : --mind large.
 
 Reprendre un entraînement interrompu (il repart au début de l'époque coupée) :
@@ -55,17 +57,18 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm   # texte dans le terminal, barre graphique dans un notebook (Colab, Jupyter)
 
 from newsrec.data.mind import MIND_DIRS, DataConfig, MindData, build_news_index, load_mind
+from newsrec.data.popularity import add_popularity
 from newsrec.data.sampling import TrainDataset
 from newsrec.device import get_device, model_device, to_device
-from newsrec.evaluate import evaluate_model, train_clicks
+from newsrec.evaluate import evaluate_model, model_scores, train_clicks
 from newsrec.metrics import METRICS
-from newsrec.models import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, PopularityModel, SubcategoryModel,
-                            build_fastformer)
+from newsrec.models import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, HybridModel, PopularityModel,
+                            SubcategoryModel, build_fastformer)
 
 MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view", "fastformer_minilm_frozen",
           "fastformer_minilm", "fastformer_minilm_multi_view_frozen", "fastformer_minilm_multi_view",
           "fastformer_bert_frozen", "fastformer_bert",
-          "fastformer_roberta_frozen", "fastformer_roberta", "fastformer_roberta_multi_view"]
+          "fastformer_roberta_frozen", "fastformer_roberta", "fastformer_roberta_multi_view", "hybrid"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
 
@@ -85,7 +88,7 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim
     losses = []
     for batch in loader:
         batch = to_device(batch, device)
-        scores = model(batch["history"], batch["history_mask"], batch["candidates"])   # (B, K+1)
+        scores = model_scores(model, batch)                 # (B, K+1)
         loss = softmax_loss(scores)
 
         optimizer.zero_grad()
@@ -255,7 +258,21 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
         model_args = {"title_encoder": "bert", "bert_name": ROBERTA_NAME, "bert_cache": True,
                       "use_abstract": False, "use_subcategory": True, **model_args}
         return build_fastformer(data.news, news_index, multi_view=True, **model_args)
+    if name == "hybrid":   # un modèle de texte déjà entraîné (init_from) et figé, plus la popularité récente
+        # ses propres réglages ; tous les autres sont ceux du modèle de texte
+        hybrid_args = {key: model_args.pop(key) for key in ["gate_shown", "memory_hours", "delay_hours"]
+                       if key in model_args}
+        text_name = model_args.pop("text_model", "fastformer_minilm_multi_view")
+        text_args = {"bert_cache": False, **model_args}   # chaque article n'est lu qu'une fois : pas de cache
+        return HybridModel(build_model(text_name, data, news_index, **text_args), **hybrid_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
+
+
+def data_for_model(model: nn.Module, data: MindData, news_index: dict[str, int]) -> MindData:
+    """Les données pour ce modèle : avec la popularité récente des candidats pour le modèle hybride."""
+    if isinstance(model, HybridModel):
+        return add_popularity(data, news_index, model.memory_hours, model.delay_hours)
+    return data
 
 
 def read_config(path: str | Path) -> tuple[list[str], dict]:
@@ -372,6 +389,8 @@ def main():
                 parser.error(f"--init-from : pas de model.pt dans {short(init_run)}")
             # ex. fastformer_minilm_frozen_20270105-101010 : le nom du dossier s'il est dans results/
             config["init_from"] = init_run.name if init_run.parent == args.results_dir else str(init_run)
+        elif config["model"] == "hybrid":
+            parser.error("hybrid part d'un modèle de texte déjà entraîné : --init-from fastformer_minilm_multi_view")
         run_dir = None
         if not args.no_save:
             # créé dès le départ, pour pouvoir reprendre si l'entraînement est coupé
@@ -396,15 +415,19 @@ def main():
     model = build_model(config["model"], data, news_index, **config.get("model_args", {}))
     if config.get("init_from"):                    # les poids d'un lancement précédent, ex. MiniLM figé
         init_run = find_run(config["init_from"], args.results_dir)
-        model.load_state_dict(torch.load(init_run / "model.pt", map_location="cpu"))
+        start = model.text_model if isinstance(model, HybridModel) else model   # hybride : les poids du texte
+        start.load_state_dict(torch.load(init_run / "model.pt", map_location="cpu"))
         print(f"poids de départ : {short(init_run)}")
     model = model.to(device)
+    data = data_for_model(model, data, news_index)
 
     # 3. l'entraînement (la popularité n'a rien à entraîner)
+    # modèle hybride : ses 3 poids s'apprennent sur valid, car son modèle de texte a déjà vu les clics du train
+    train = data.valid if isinstance(model, HybridModel) else data.train
     history = None
     if len(list(model.parameters())) > 0:
         try:
-            history = fit(model, data.train, data.valid, news_index, epochs=config["epochs"],
+            history = fit(model, train, data.valid, news_index, epochs=config["epochs"],
                           batch_size=config["batch_size"], lr=config["lr"],
                           n_negatives=config["n_negatives"],
                           weight_decay=config.get("weight_decay", 0.0), seed=config["seed"],
@@ -436,6 +459,7 @@ def evaluate_run(run_dir: str | Path, data: MindData, news_index: dict[str, int]
     """Recharge le modèle d'un lancement, l'évalue sur le test et écrit test.csv dans son dossier."""
     run_dir = Path(run_dir)
     model = load_model(run_dir, data, news_index).to(device)
+    data = data_for_model(model, data, news_index)
     clicks = train_clicks(data.train)   # pour les groupes de popularité
 
     test = evaluate_model(model, data.test, news_index, clicks, desc="test")

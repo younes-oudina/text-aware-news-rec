@@ -17,6 +17,7 @@ from newsrec.data.mind import DataConfig, build_news_index, load_mind
 from newsrec.predict import main as predict_main
 from newsrec.predict import predict_run, ranks, write_predictions
 from newsrec.train import main as train_main
+from newsrec.train import save_run
 
 
 class IndexModel(nn.Module):
@@ -144,6 +145,21 @@ def test_main_predict_de_bout_en_bout(monkeypatch, tmp_path, tiny_mind_dir, caps
 
     assert len(read_prediction(run_dir / "prediction.zip")) == 3
     assert "codabench" in capsys.readouterr().out
+
+
+def test_predict_refuse_le_modele_hybride(monkeypatch, tmp_path, tiny_mind_dir, capsys):
+    # il a besoin des clics du jour, cachés dans le test officiel ; le refus vient avant de charger le modèle
+    run_dir = tmp_path / "results" / "hybrid_20270101-000000"
+    save_run(run_dir, {"model": "hybrid", "mind": "large"}, IndexModel())
+    data = load_mind(DataConfig(data_dir=tiny_mind_dir))
+    with pytest.raises(ValueError, match="hybride"):
+        predict_run(run_dir, data, build_news_index(data.news), tiny_mind_dir)
+
+    monkeypatch.setattr(sys, "argv", ["predict", "hybrid", "--results-dir", str(tmp_path / "results")])
+    with pytest.raises(SystemExit):
+        predict_main()
+    assert "hybride" in capsys.readouterr().err
+    assert not (run_dir / "prediction.zip").exists()
 
 
 def test_main_predict_refuse_un_modele_de_mind_small(monkeypatch, tmp_path, tiny_mind_dir, capsys):
