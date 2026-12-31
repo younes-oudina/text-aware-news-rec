@@ -17,7 +17,7 @@ Avec title_encoder="bert", BERT + pooling remplace « GloVe + Fastformer titre �
 Le modèle fastformer_minilm, c'est title_encoder="bert" avec MiniLM-L12 (MINILM_NAME), un petit BERT ;
 fastformer_minilm_frozen, le même avec MiniLM figé.
 fastformer_bert_frozen et fastformer_bert : les deux mêmes étapes avec BERT-base (BERT_NAME) ;
-fastformer_roberta_frozen et fastformer_roberta : avec RoBERTa-base (ROBERTA_NAME).
+fastformer_roberta : RoBERTa-base (ROBERTA_NAME), ajusté en une seule étape ; fastformer_roberta_frozen, figé.
 Avec bert_cache=True, la sortie des couches figées de BERT est calculée une seule fois pour tous les
 articles (le cache) : à chaque batch, seules les couches ajustées sont recalculées.
 
@@ -33,17 +33,18 @@ comme dans NAML (Wu et al., 2019, *Neural News Recommendation with Attentive Mul
 use_abstract=False enlève l'abstract, use_subcategory=True ajoute la sous-catégorie. Les modèles
 fastformer_minilm_multi_view_frozen et fastformer_minilm_multi_view : titre lu par MiniLM + catégorie
 + sous-catégorie, sans l'abstract, avec les deux mêmes étapes que fastformer_minilm.
+fastformer_roberta_multi_view : les mêmes vues avec RoBERTa-base, en une seule étape.
 
     uv run train --config configs/fastformer.yaml          # GloVe (scripts/download_glove.sh)
     uv run train --config configs/fastformer_minilm_frozen.yaml   # MiniLM-L12 figé (1re étape)
     uv run train --config configs/fastformer_minilm.yaml   # ses 2 dernières couches ajustées (2e étape, GPU)
     uv run train --config configs/fastformer_bert_frozen.yaml   # BERT-base figé (1re étape)
     uv run train --config configs/fastformer_bert.yaml     # ses 2 dernières couches ajustées (2e étape, GPU)
-    uv run train --config configs/fastformer_roberta_frozen.yaml   # RoBERTa-base, les deux mêmes étapes
-    uv run train --config configs/fastformer_roberta.yaml
+    uv run train --config configs/fastformer_roberta.yaml  # RoBERTa-base, 2 couches ajustées, en une étape (GPU)
     uv run train --config configs/fastformer_multi_view.yaml   # titre + abstract + catégorie
     uv run train --config configs/fastformer_minilm_multi_view_frozen.yaml   # MiniLM + catégorie + sous-catégorie
     uv run train --config configs/fastformer_minilm_multi_view.yaml   # puis ses 2 dernières couches ajustées
+    uv run train --config configs/fastformer_roberta_multi_view.yaml   # RoBERTa + catégorie + sous-catégorie (GPU)
 
     model = build_fastformer(data.news, news_index, glove_path="data/glove/glove.6B.300d.txt")
     scores = model(history, history_mask, candidates)        # (B, C), comme les autres modèles

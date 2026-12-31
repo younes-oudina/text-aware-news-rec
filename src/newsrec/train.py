@@ -65,7 +65,7 @@ from newsrec.models import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, PopularityMode
 MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view", "fastformer_minilm_frozen",
           "fastformer_minilm", "fastformer_minilm_multi_view_frozen", "fastformer_minilm_multi_view",
           "fastformer_bert_frozen", "fastformer_bert",
-          "fastformer_roberta_frozen", "fastformer_roberta"]
+          "fastformer_roberta_frozen", "fastformer_roberta", "fastformer_roberta_multi_view"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
 
@@ -251,6 +251,10 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
     if name == "fastformer_roberta":      # comme fastformer_bert, avec RoBERTa-base
         model_args = {"title_encoder": "bert", "bert_name": ROBERTA_NAME, "bert_cache": True, **model_args}
         return build_fastformer(data.news, news_index, **model_args)
+    if name == "fastformer_roberta_multi_view":   # comme fastformer_minilm_multi_view, avec RoBERTa-base
+        model_args = {"title_encoder": "bert", "bert_name": ROBERTA_NAME, "bert_cache": True,
+                      "use_abstract": False, "use_subcategory": True, **model_args}
+        return build_fastformer(data.news, news_index, multi_view=True, **model_args)
     raise ValueError(f"modèle inconnu : {name} (choix : {', '.join(MODELS)})")
 
 

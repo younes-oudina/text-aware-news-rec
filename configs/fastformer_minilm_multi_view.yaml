@@ -10,7 +10,7 @@ epochs: 8           # un maximum : la patience arrête avant si valid ne progres
 batch_size: 64      # plus petit qu'avec MiniLM figé : les 2 couches ajustées prennent de la mémoire
 lr: 0.0001          # projection, pooling et Fastformer user
 bert_lr: 0.00002    # les 2 couches de MiniLM : un plus petit pas, elles partent de poids déjà bons
-patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+patience: 3         # arrêt anticipé : après 3 époques de suite sans meilleure AUC sur valid
 n_negatives: 4      # négatifs tirés pour chaque clic
 weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
 max_history: 50     # clics les plus récents gardés dans l'historique

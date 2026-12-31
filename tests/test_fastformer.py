@@ -700,16 +700,20 @@ def test_multi_view_bert_apprend_avec_fit(tiny_bert_dir):
 
 # ---------- RoBERTa : le padding est le token 1, pas 0 ----------
 
-def test_build_fastformer_avec_roberta_padding_1(tmp_path):
+def save_tiny_roberta(folder):
+    """Un RoBERTa minuscule tiré au hasard (3 couches de 16 nombres), qui lit les titres lettre par lettre."""
     from transformers import RobertaConfig, RobertaModel, RobertaTokenizer
     letters = "abcdefghijklmnopqrstuvwxyzĠ"                       # Ġ : l'espace, chez RoBERTa
     tokens = ["<s>", "<pad>", "</s>", "<unk>", "<mask>"] + list(letters) + [c.upper() for c in letters[:26]]
-    RobertaTokenizer(vocab={t: i for i, t in enumerate(tokens)}, merges=[]).save_pretrained(tmp_path)
+    RobertaTokenizer(vocab={t: i for i, t in enumerate(tokens)}, merges=[]).save_pretrained(folder)
     torch.manual_seed(0)
     config = RobertaConfig(vocab_size=len(tokens), hidden_size=16, num_hidden_layers=3, num_attention_heads=2,
                            intermediate_size=32, max_position_embeddings=40, initializer_range=0.5)
-    RobertaModel(config, add_pooling_layer=False).save_pretrained(tmp_path)
+    RobertaModel(config, add_pooling_layer=False).save_pretrained(folder)
 
+
+def test_build_fastformer_avec_roberta_padding_1(tmp_path):
+    save_tiny_roberta(tmp_path)
     news = NEWS.copy()
     empty = news.index[-1]
     news.loc[empty, "title"] = ""
@@ -728,6 +732,32 @@ def test_build_fastformer_avec_roberta_padding_1(tmp_path):
     torch.testing.assert_close(cached, full, atol=2e-3, rtol=0)   # le cache est en float16
     assert (full[0] == 0).all() and (full[NEWS_INDEX[empty]] == 0).all()
     assert full[1].abs().max() > 0.01
+
+
+def test_multi_view_avec_roberta_la_categorie_1_n_est_pas_un_padding(tmp_path):
+    # chez RoBERTa le padding des titres est 1, mais 1 est aussi une vraie catégorie (finance, N3)
+    save_tiny_roberta(tmp_path)
+    news = NEWS.copy()
+    news.loc["N3", "title"] = ""
+    model = build_fastformer(news, NEWS_INDEX, title_encoder="bert", bert_name=str(tmp_path), dim=DIM,
+                             n_heads=HEADS, title_length=12, bert_trainable_layers=1, bert_cache=True,
+                             multi_view=True, use_abstract=False, use_subcategory=True).eval()
+    encoder = model.news_encoder
+    n3 = NEWS_INDEX["N3"]
+    assert model.news_words[0].tolist() == [1] * 12 + [0, 0]      # l'article de padding : 1 (titre), 0 (catégories)
+    assert model.news_words[n3].tolist() == [1] * 12 + [1, 2]     # pas de titre, finance = 1, markets = 2
+
+    torch.nn.init.zeros_(encoder.fusion.query.weight)             # poids égaux entre les vues présentes
+    ids = torch.arange(len(NEWS_INDEX) + 1)
+    with torch.no_grad():
+        cached = model.news_vectors(ids)
+        model.bert_cache = False
+        full = model.news_vectors(ids)
+        r_cat = torch.relu(encoder.category_proj(encoder.category_embedding(torch.tensor(1))))
+        r_sub = torch.relu(encoder.subcategory_proj(encoder.subcategory_embedding(torch.tensor(2))))
+    torch.testing.assert_close(cached, full, atol=2e-3, rtol=0)   # le cache est en float16
+    assert (full[0] == 0).all()
+    torch.testing.assert_close(full[n3], (r_cat + r_sub) / 2, atol=1e-6, rtol=0)   # sans le titre, vide
 
 
 # --- multi-vues sans abstract : titre (BERT) + catégorie + sous-catégorie -------------------

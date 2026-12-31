@@ -872,6 +872,27 @@ def test_build_model_fastformer_minilm_multi_view_titre_categorie_sous_categorie
         assert any(p.requires_grad for p in encoder.title_encoder.bert.parameters()) == trained
 
 
+def test_build_model_fastformer_roberta_multi_view_roberta_et_les_trois_vues(monkeypatch, tmp_path, tiny_bert_dir):
+    # un autre modèle que MiniLM pour RoBERTa, pour voir lequel est chargé (hidden 8 et 16)
+    from transformers import AutoTokenizer, BertConfig, BertModel
+    other = tmp_path / "other"
+    AutoTokenizer.from_pretrained(tiny_bert_dir).save_pretrained(other)
+    BertModel(BertConfig(vocab_size=21, hidden_size=8, num_hidden_layers=3, num_attention_heads=2,
+                         intermediate_size=16, max_position_embeddings=64),
+              add_pooling_layer=False).save_pretrained(other)
+    monkeypatch.setattr("newsrec.train.ROBERTA_NAME", str(other))
+
+    model = build_model("fastformer_roberta_multi_view", make_data(), NEWS_INDEX, title_length=6, dim=8, n_heads=2)
+    encoder = model.news_encoder
+    assert isinstance(encoder, MultiViewEncoder)
+    assert encoder.title_encoder.bert.config.hidden_size == 8               # RoBERTa, pas MiniLM (16)
+    assert (encoder.use_abstract, encoder.use_category, encoder.use_subcategory) == (False, True, True)
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 6 + 1 + 1)       # titre | catégorie | sous-catégorie
+    assert model.bert_cache
+    trained = [any(p.requires_grad for p in layer.parameters()) for layer in encoder.title_encoder.bert.encoder.layer]
+    assert trained == [False, True, True]                                   # les 2 dernières couches
+
+
 def test_param_groups_multi_view_les_categories_ont_le_lr_normal():
     model = build_model("fastformer_minilm_multi_view", make_data(), NEWS_INDEX, dim=8, n_heads=2)
     bert, others = param_groups(model, lr=1e-3, bert_lr=2e-5)
@@ -1067,3 +1088,16 @@ def test_yaml_minilm_multi_view_comme_minilm_plus_les_deux_vues():
                  ["use_abstract", "use_category", "use_subcategory", "category_dim"]}
         assert views == {"use_abstract": False, "use_category": True, "use_subcategory": True, "category_dim": 100}
         assert multi == minilm                               # l'écart entre les deux vient des vues
+
+
+def test_yaml_roberta_multi_view_comme_minilm_multi_view_sauf_le_modele_de_langue():
+    roberta, minilm = [yaml.safe_load((CONFIGS_DIR / f"fastformer_{f}_multi_view.yaml").read_text(encoding="utf-8"))
+                       for f in ["roberta", "minilm"]]
+    assert roberta["model"] == "fastformer_roberta_multi_view"
+    assert roberta["model_args"]["bert_name"] == ROBERTA_NAME
+    assert "init_from" not in roberta                        # une seule étape, sans run figé avant
+    minilm.pop("init_from")
+    for settings in (roberta, minilm):
+        settings.pop("model")
+        settings["model_args"].pop("bert_name")
+    assert roberta == minilm                                 # l'écart entre les deux vient du modèle de langue
