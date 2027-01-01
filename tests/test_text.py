@@ -149,6 +149,16 @@ def test_encode_titles_bert_coupe_en_gardant_sep(tiny_bert_dir):
     assert tokens[3].tolist() == [2, 1, 1, 3]                       # [CLS] a very [SEP] -> [UNK]
 
 
+def test_encode_titles_bert_prefixe_devant_chaque_titre(tiny_bert_dir):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_bert_dir)
+    tokens = encode_titles_bert(NEWS, NEWS_INDEX, tokenizer, title_length=6, prefix="rain ")      # rain = 18
+    assert tokens[1].tolist() == [2, 18, 5, 6, 5, 3]                # [CLS] rain dogs love dogs [SEP]
+    assert tokens[2].tolist() == [2, 18, 8, 3, 0, 0]                # [CLS] rain cats [SEP]
+    assert tokens[0].tolist() == [0] * 6                            # l'article de padding : pas même le préfixe
+    empty = encode_titles_bert(NEWS, NEWS_INDEX, tokenizer, title_length=6, column="abstract", prefix="rain ")
+    assert empty[2].tolist() == [0] * 6                             # un texte vide non plus
+
+
 def test_encode_titles_bert_suit_news_index(tiny_bert_dir):
     tokenizer = AutoTokenizer.from_pretrained(tiny_bert_dir)
     tokens = encode_titles_bert(NEWS, {"N1": 3, "N2": 2, "N3": 1}, tokenizer, title_length=6)

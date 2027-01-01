@@ -18,6 +18,9 @@ Ou avec les réglages d'un fichier de configs/ (une option tapée remplace celle
 Sur le GPU s'il y en a un (défaut : --device auto), ou en le forçant : --device cpu, --device cuda.
 Arrêt anticipé après 2 époques de suite sans meilleure AUC sur valid : --patience 2.
 Un pas plus petit pour BERT : --bert-lr 2e-5 ; partir des poids d'un lancement : --init-from <dossier ou modèle>.
+Un pas qui descend en ligne droite jusqu'à 0, sans arrêt anticipé : --lr-decay.
+Pour un modèle de texte, la popularité en renfort pendant l'entraînement : --with-popularity
+(les deux servent dans configs/fastformer_e5_multi_view.yaml).
 Le modèle hybride part toujours d'un modèle de texte déjà entraîné : --config configs/hybrid.yaml.
 Sur MIND-small par défaut ; sur MIND-large en option (bash scripts/download_data.sh large) : --mind large.
 
@@ -59,18 +62,21 @@ from tqdm.auto import tqdm   # texte dans le terminal, barre graphique dans un n
 from newsrec.data.mind import MIND_DIRS, DataConfig, MindData, build_news_index, load_mind
 from newsrec.data.popularity import add_popularity
 from newsrec.data.sampling import TrainDataset
+from newsrec.data.similar_readers import add_similar_readers
 from newsrec.device import get_device, model_device, to_device
 from newsrec.evaluate import evaluate_model, model_scores, train_clicks
 from newsrec.metrics import METRICS
-from newsrec.models import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, HybridModel, PopularityModel,
-                            SubcategoryModel, build_fastformer)
+from newsrec.models import (BERT_NAME, E5_NAME, MINILM_NAME, ROBERTA_NAME, HybridModel, PopularityModel,
+                            SubcategoryModel, TextWithPopularity, build_fastformer)
 
 MODELS = ["popularity", "subcategory", "fastformer", "fastformer_multi_view", "fastformer_minilm_frozen",
           "fastformer_minilm", "fastformer_minilm_multi_view_frozen", "fastformer_minilm_multi_view",
           "fastformer_bert_frozen", "fastformer_bert",
-          "fastformer_roberta_frozen", "fastformer_roberta", "fastformer_roberta_multi_view", "hybrid"]
+          "fastformer_roberta_frozen", "fastformer_roberta", "fastformer_roberta_multi_view",
+          "fastformer_e5_multi_view", "hybrid"]
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"   # un fichier de réglages par modèle
+POPULARITY_LR = 0.01   # le pas des 3 poids de la popularité en renfort (with_popularity), plus grand que celui du texte
 
 
 def softmax_loss(scores: torch.Tensor) -> torch.Tensor:
@@ -80,7 +86,8 @@ def softmax_loss(scores: torch.Tensor) -> torch.Tensor:
 
 
 def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim.Optimizer,
-                    bar: tqdm | None = None) -> float:
+                    bar: tqdm | None = None,
+                    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None) -> float:
     """Une passe sur tout le train ; renvoie la perte moyenne des batchs."""
     model.train()
     device = model_device(model)   # le batch doit être là où sont les poids (CPU ou GPU)
@@ -94,6 +101,8 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, optimizer: torch.optim
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()                                # lr_decay : un pas un peu plus petit au batch suivant
 
         losses.append(loss.item())
         if bar is not None:                                 # barre de progression : un batch de plus
@@ -124,7 +133,8 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         news_index: dict[str, int], epochs: int = 3, batch_size: int = 128, lr: float = 1e-3,
         n_negatives: int = 4, history_length: int | None = None, weight_decay: float = 0.0,
         seed: int = 0, verbose: bool = True, checkpoint: str | Path | None = None,
-        patience: int | None = None, bert_lr: float | None = None) -> pd.DataFrame:
+        patience: int | None = None, bert_lr: float | None = None,
+        lr_decay: bool = False, with_popularity: bool = False) -> pd.DataFrame:
     """Entraîne le modèle et revient à la meilleure époque sur valid (AUC) ; renvoie l'historique.
 
     patience : arrêt anticipé après patience époques de suite sans meilleure AUC sur valid
@@ -132,15 +142,35 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
 
     bert_lr : le pas des poids de BERT (ex. 2e-5), le reste garde lr ; None : lr pour tout le modèle.
 
+    lr_decay : les pas descendent en ligne droite, de leur valeur au 1er batch jusqu'à 0 après le dernier. On garde
+    alors la dernière époque, et pas la meilleure sur valid : c'est là que le modèle se pose.
+
+    with_popularity (modèle de texte) : pendant l'entraînement, la popularité récente s'ajoute au score du texte
+    (TextWithPopularity, models/hybrid.py). L'AUC sur valid et le modèle gardé sont ceux du texte seul.
+
     checkpoint : fichier de reprise écrit après chaque époque ; s'il existe déjà, l'entraînement
     reprend après la dernière époque terminée, exactement comme s'il n'avait pas été coupé.
     """
+    if lr_decay and patience is not None:
+        raise ValueError("lr_decay : les pas descendent jusqu'à la dernière époque, sans arrêt anticipé (patience)")
     torch.manual_seed(seed)   # même mélange des batchs et mêmes négatifs à chaque lancement
 
     dataset = TrainDataset(train, news_index, n_negatives, history_length)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-    optimizer = torch.optim.Adam(param_groups(model, lr, bert_lr), lr=lr,
+
+    groups = param_groups(model, lr, bert_lr)
+    trained = model                                # ce que l'on entraîne : le modèle, ou…
+    if with_popularity:                            # … le modèle et la popularité, avec ses 3 poids à elle
+        trained = TextWithPopularity(model).to(model_device(model))
+        popularity_weights = [trained.popularity_weight, trained.bias, trained.seen_weight]
+        groups.append({"params": popularity_weights, "lr": POPULARITY_LR})
+    optimizer = torch.optim.Adam(groups, lr=lr,
                                  weight_decay=weight_decay)   # régularisation L2 : pénalise les grands poids
+
+    scheduler = None
+    if lr_decay:                                   # après k batchs sur n : le pas de départ × (1 - k / n)
+        n_batches = epochs * len(loader)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda k: 1 - k / n_batches)
 
     rows = []
     best_auc = -1.0
@@ -151,8 +181,10 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
     # reprise : on recharge tout ce qu'il faut pour continuer à l'identique
     if checkpoint is not None and Path(checkpoint).exists():
         state = torch.load(checkpoint, map_location=model_device(model))   # même s'il vient d'un autre device
-        model.load_state_dict(state["model"])
+        trained.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])   # Adam garde des moyennes des gradients
+        if scheduler is not None:
+            scheduler.load_state_dict(state["scheduler"])   # le nombre de batchs déjà faits
         rows = state["rows"]
         best_auc = state["best_auc"]
         best_state = state["best_state"]
@@ -172,7 +204,7 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         # une barre par époque : la perte pendant l'entraînement, puis l'AUC sur valid à la fin
         bar = tqdm(total=len(loader), desc=f"epoch {epoch}/{epochs}", unit="batch",
                    mininterval=0.5, disable=not verbose)
-        row = {"epoch": epoch, "loss": train_one_epoch(model, loader, optimizer, bar)}
+        row = {"epoch": epoch, "loss": train_one_epoch(trained, loader, optimizer, bar, scheduler)}
 
         if valid is not None:
             metrics = evaluate_model(model, valid, news_index, history_length=history_length,
@@ -194,8 +226,9 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         if checkpoint is not None:
             torch.save({
                 "epoch": epoch,
-                "model": model.state_dict(),
+                "model": trained.state_dict(),
                 "optimizer": optimizer.state_dict(),
+                "scheduler": None if scheduler is None else scheduler.state_dict(),
                 "rows": rows,
                 "best_auc": best_auc,
                 "best_state": best_state,
@@ -209,7 +242,7 @@ def fit(model: nn.Module, train: pd.DataFrame, valid: pd.DataFrame | None,
         bar.set_postfix_str(summary)
         bar.close()
 
-    if best_state is not None:
+    if best_state is not None and not lr_decay:
         model.load_state_dict(best_state)   # on revient aux poids de la meilleure époque
 
     return pd.DataFrame(rows).set_index("epoch")
@@ -258,10 +291,15 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
         model_args = {"title_encoder": "bert", "bert_name": ROBERTA_NAME, "bert_cache": True,
                       "use_abstract": False, "use_subcategory": True, **model_args}
         return build_fastformer(data.news, news_index, multi_view=True, **model_args)
+    if name == "fastformer_e5_multi_view":   # les mêmes vues avec E5-base, et l'attention guidée par le candidat
+        model_args = {"title_encoder": "bert", "bert_name": E5_NAME, "title_prefix": "query: ", "title_length": 34,
+                      "bert_cache": True, "use_abstract": False, "use_subcategory": True,
+                      "candidate_attention": True, **model_args}
+        return build_fastformer(data.news, news_index, multi_view=True, **model_args)
     if name == "hybrid":   # un modèle de texte déjà entraîné (init_from) et figé, plus la popularité récente
         # ses propres réglages ; tous les autres sont ceux du modèle de texte
-        hybrid_args = {key: model_args.pop(key)
-                       for key in ["gate_shown", "memory_hours", "delay_hours", "use_seen_today"] if key in model_args}
+        names = ["gate_shown", "memory_hours", "delay_hours", "use_seen_today", "use_similar_readers"]
+        hybrid_args = {key: model_args.pop(key) for key in names if key in model_args}
         text_name = model_args.pop("text_model", "fastformer_minilm_multi_view")
         text_args = {"bert_cache": False, **model_args}   # chaque article n'est lu qu'une fois : pas de cache
         return HybridModel(build_model(text_name, data, news_index, **text_args), **hybrid_args)
@@ -269,9 +307,11 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
 
 
 def data_for_model(model: nn.Module, data: MindData, news_index: dict[str, int]) -> MindData:
-    """Les données pour ce modèle : avec la popularité récente des candidats pour le modèle hybride."""
+    """Les données pour ce modèle : pour l'hybride, avec la popularité récente des candidats (et leurs lecteurs)."""
     if isinstance(model, HybridModel):
-        return add_popularity(data, news_index, model.memory_hours, model.delay_hours)
+        data = add_popularity(data, news_index, model.memory_hours, model.delay_hours)
+        if model.use_similar_readers:
+            data = add_similar_readers(data, news_index, model, model.delay_hours)
     return data
 
 
@@ -283,9 +323,14 @@ def read_config(path: str | Path) -> tuple[list[str], dict]:
     model_args = settings.pop("model_args", None) or {}       # réglages propres au modèle, ex. {"dim": 32}
 
     # le reste s'écrit comme des options tapées : {"batch_size": 128}  ->  ["--batch-size", "128"]
+    # et pour une option sans valeur : {"lr_decay": True}  ->  ["--lr-decay"] (False : rien)
     options = []
     for key, value in settings.items():
-        options += ["--" + key.replace("_", "-"), str(value)]
+        option = "--" + key.replace("_", "-")
+        if value is True:
+            options.append(option)
+        elif value is not False:
+            options += [option, str(value)]
 
     return options, model_args
 
@@ -332,6 +377,10 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--bert-lr", type=float, default=None,
                         help="le pas des couches ajustées de BERT, ex. 2e-5 (défaut : --lr pour tout le modèle)")
+    parser.add_argument("--lr-decay", action="store_true",
+                        help="les pas descendent en ligne droite jusqu'à 0 ; garde la dernière époque (sans --patience)")
+    parser.add_argument("--with-popularity", action="store_true",
+                        help="modèle de texte : la popularité récente s'ajoute au score, pendant l'entraînement seulement")
     parser.add_argument("--init-from", metavar="RUN",
                         help="part des poids d'un lancement : son dossier, ou un modèle (son dernier lancement)")
     parser.add_argument("--n-negatives", type=int, default=4)
@@ -367,6 +416,10 @@ def main():
         options, model_args = read_config(config_path)
         argv = options + argv
     args = parser.parse_args(argv)
+    if args.lr_decay and args.patience is not None:
+        parser.error("--lr-decay va jusqu'à la dernière époque : pas de --patience avec lui")
+    if args.with_popularity and args.model == "hybrid":
+        parser.error("--with-popularity est pour un modèle de texte : hybrid a déjà la popularité")
 
     # 0. le dossier du lancement et ses réglages
     if args.resume is not None:
@@ -420,9 +473,11 @@ def main():
         print(f"poids de départ : {short(init_run)}")
     model = model.to(device)
     data = data_for_model(model, data, news_index)
+    if config.get("with_popularity"):              # la popularité en renfort pendant l'entraînement du texte
+        data = add_popularity(data, news_index)
 
     # 3. l'entraînement (la popularité n'a rien à entraîner)
-    # modèle hybride : ses 3 ou 4 poids s'apprennent sur valid, car son modèle de texte a déjà vu les clics du train
+    # modèle hybride : ses 3 à 5 poids s'apprennent sur valid, car son modèle de texte a déjà vu les clics du train
     train = data.valid if isinstance(model, HybridModel) else data.train
     history = None
     if len(list(model.parameters())) > 0:
@@ -432,7 +487,8 @@ def main():
                           n_negatives=config["n_negatives"],
                           weight_decay=config.get("weight_decay", 0.0), seed=config["seed"],
                           checkpoint=checkpoint, patience=config.get("patience"),
-                          bert_lr=config.get("bert_lr"))
+                          bert_lr=config.get("bert_lr"), lr_decay=config.get("lr_decay", False),
+                          with_popularity=config.get("with_popularity", False))
         except KeyboardInterrupt:                  # Ctrl+C : on dit comment reprendre
             if run_dir is not None:
                 print(f"\ninterrompu ; pour reprendre : uv run train --resume {short(run_dir)}")

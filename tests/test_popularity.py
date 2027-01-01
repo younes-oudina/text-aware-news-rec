@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from newsrec.data.mind import MindData
-from newsrec.data.popularity import POPULARITY_COLUMNS, add_popularity
+from newsrec.data.popularity import POPULARITY_COLUMNS, SIGNAL_COLUMNS, add_popularity
 from newsrec.data.sampling import TrainDataset
 from newsrec.evaluate import EvalDataset, collate, model_scores, score_impressions
 
@@ -199,10 +199,10 @@ def test_seen_today_comme_un_calcul_direct():
 # --- des données au modèle : TrainDataset, EvalDataset, collate, model_scores ---------------
 
 def with_columns(df):
-    """Des colonnes faciles à suivre : 10, 100 et 1000 × le numéro de l'article."""
+    """Des colonnes faciles à suivre : 10, 100, 1000 et 10 000 × le numéro de l'article."""
     numbers = [np.array([NEWS_INDEX[n] for n in ids], dtype=np.float32) for ids in df["candidates"]]
     return df.assign(popularity=[10 * x for x in numbers], times_shown=[100 * x for x in numbers],
-                     seen_today=[1000 * x for x in numbers])
+                     seen_today=[1000 * x for x in numbers], similar_readers=[10000 * x for x in numbers])
 
 
 def test_train_dataset_chaque_candidat_garde_ses_nombres():
@@ -218,7 +218,8 @@ def test_train_dataset_chaque_candidat_garde_ses_nombres():
         assert item["popularity"].tolist() == (10 * item["candidates"]).tolist()
         assert item["times_shown"].tolist() == (100 * item["candidates"]).tolist()
         assert item["seen_today"].tolist() == (1000 * item["candidates"]).tolist()
-        assert {item[key].dtype for key in POPULARITY_COLUMNS} == {torch.float32}
+        assert item["similar_readers"].tolist() == (10000 * item["candidates"]).tolist()
+        assert {item[key].dtype for key in SIGNAL_COLUMNS} == {torch.float32}
 
 
 def test_les_datasets_sans_les_colonnes_ne_changent_pas():
@@ -234,6 +235,7 @@ def test_collate_complete_les_nombres_par_des_zeros():
     assert batch["popularity"].tolist() == [[30, 40, 0], [10, 30, 50]]
     assert batch["times_shown"].tolist() == [[300, 400, 0], [100, 300, 500]]
     assert batch["seen_today"].tolist() == [[3000, 4000, 0], [1000, 3000, 5000]]
+    assert batch["similar_readers"].tolist() == [[30000, 40000, 0], [10000, 30000, 50000]]
 
 
 class SumModel(nn.Module):

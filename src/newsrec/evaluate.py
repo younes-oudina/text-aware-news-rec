@@ -2,7 +2,7 @@
 
 Pas de négatifs tirés : un exemple = une impression avec TOUS ses candidats.
 Le modèle s'appelle comme à l'entraînement, par model_scores : model(history, history_mask, candidates)
--> (B, C), avec en plus popularity, times_shown et seen_today pour le modèle hybride.
+-> (B, C), avec en plus popularity, times_shown, seen_today… pour le modèle hybride (sa liste inputs).
 
     clicks = train_clicks(data.train)
     evaluate_model(model, data.valid, news_index, clicks)
@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, Dataset
 from tqdm.auto import tqdm   # texte dans le terminal, barre graphique dans un notebook (Colab, Jupyter)
 
 from newsrec.data.mind import to_long
-from newsrec.data.popularity import POPULARITY_COLUMNS
+from newsrec.data.popularity import SIGNAL_COLUMNS
 from newsrec.data.sampling import pad
 from newsrec.device import model_device, to_device
 from newsrec.metrics import evaluate, evaluate_by_group
@@ -41,8 +41,8 @@ class EvalDataset(Dataset):
         self.histories = [to_idx(h) for h in behaviors["history"]]
         self.candidates = [to_idx(c) for c in behaviors["candidates"]]
         self.labels = [np.array(y, dtype=np.int64) for y in behaviors["labels"]]
-        # popularity, times_shown et seen_today, si elles sont dans les données (modèle hybride)
-        self.extra = {key: list(behaviors[key]) for key in POPULARITY_COLUMNS if key in behaviors}
+        # popularity, times_shown, seen_today et similar_readers, si elles sont dans les données (modèle hybride)
+        self.extra = {key: list(behaviors[key]) for key in SIGNAL_COLUMNS if key in behaviors}
 
         # par défaut : la taille du plus long historique (comme TrainDataset)
         if history_length is None:
@@ -82,7 +82,7 @@ def collate(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         "candidates_mask": candidates != 0,      # (B, C) les articles sont numérotés à partir de 1
         "labels": labels,                                                        # (B, C)
     }
-    for key in POPULARITY_COLUMNS:               # (B, C) pour le modèle hybride, complétés par des 0
+    for key in SIGNAL_COLUMNS:                   # (B, C) pour le modèle hybride, complétés par des 0
         if key in batch[0]:
             result[key] = torch.zeros(B, C)
             for b, item in enumerate(batch):
@@ -95,7 +95,8 @@ def model_scores(model: nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tens
     keys = getattr(model, "inputs", MODEL_INPUTS)
     for key in keys:
         if key not in batch:
-            raise ValueError(f"il manque {key} dans les données : data = add_popularity(data, news_index)")
+            raise ValueError(f"il manque {key} dans les données : data = data_for_model(model, data, news_index), "
+                             f"ou add_popularity(data, news_index) pour un entraînement with_popularity")
     return model(*[batch[key] for key in keys])
 
 

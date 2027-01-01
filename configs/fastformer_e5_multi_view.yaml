@@ -1,0 +1,35 @@
+# Nouvelle recette pour le texte, avec E5-base : uv run train --config configs/fastformer_e5_multi_view.yaml
+# Les mêmes vues que fastformer_roberta_multi_view.yaml (titre + catégorie + sous-catégorie), avec quatre changements :
+# 1. bert_name : E5-base, un BERT-base entraîné à rapprocher les textes qui parlent de la même chose ;
+# 2. with_popularity : pendant l'entraînement, la popularité récente s'ajoute au score. Le texte n'a plus à expliquer
+#    les clics qu'elle explique déjà, il apprend le reste. Ses 3 poids sont ensuite jetés : les résultats de ce
+#    lancement sont ceux du texte seul, comme pour les autres modèles de texte ;
+# 3. candidate_attention : chaque candidat choisit en plus les clics de l'historique qui lui ressemblent ;
+# 4. lr_decay : les pas descendent en ligne droite jusqu'à 0, et la dernière époque est gardée (donc pas de patience).
+# Les 2 dernières couches d'E5 sont ajustées ; la sortie des 10 premières est calculée une seule fois (bert_cache).
+# Il faut un GPU : environ 2 h sur une Tesla P100. L'étape d'après : configs/hybrid_e5.yaml.
+model: fastformer_e5_multi_view
+epochs: 3           # le nombre exact d'époques, pas un maximum : les pas arrivent à 0 à la fin de la 3e
+batch_size: 64      # s'il n'y a plus assez de mémoire sur le GPU (CUDA out of memory) : 32
+lr: 0.0001          # projection, pooling, catégories, Fastformer user et attention guidée par le candidat
+bert_lr: 0.00002    # les 2 couches d'E5 : un plus petit pas, elles partent de poids déjà bons
+lr_decay: true      # après la moitié des batchs, des pas 2 fois plus petits ; 0 après le dernier
+with_popularity: true   # la popularité en renfort, pendant l'entraînement seulement
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:         # réglages propres au modèle (arguments de build_fastformer, avec title_encoder="bert" et multi_view=True)
+  bert_name: intfloat/e5-base-v2   # E5-base de Hugging Face : 12 couches de taille 768, 110 M de paramètres
+  title_prefix: "query: "        # placé devant chaque titre : E5 a été entraîné avec
+  title_length: 34               # tokens par titre : les 32 des autres modèles + les 2 de « query: »
+  candidate_attention: true      # score = u · h_n + u_n · h_n, avec u_n les clics qui ressemblent au candidat n
+  bert_trainable_layers: 2       # les 2 dernières couches d'E5 ajustées (0 = E5 figé)
+  bert_cache: true               # la sortie des 10 couches figées calculée une fois pour tous les articles
+  use_abstract: false            # pas d'abstract : titre + catégorie + sous-catégorie
+  use_category: true             # la vue catégorie (18 dans MIND, ex. sports)
+  use_subcategory: true          # la vue sous-catégorie (270 dans MIND, ex. football_nfl)
+  category_dim: 100              # taille du vecteur de chaque (sous-)catégorie, avant la couche dense
+  dim: 256                       # taille des vecteurs des titres et de l'utilisateur
+  n_heads: 16                    # têtes du Fastformer user

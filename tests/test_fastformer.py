@@ -296,6 +296,60 @@ def test_model_memes_scores_en_mode_evaluation():
         assert torch.equal(model(*batch()), model(*batch()))
 
 
+# --- candidate_attention : chaque candidat choisit les clics qui lui ressemblent -----------
+
+def test_candidate_attention_calculee_a_la_main():
+    model = FastformerModel(torch.zeros(1, 1), torch.nn.Identity(), dim=2, n_heads=1, candidate_attention=True).eval()
+    c = math.sqrt(2) * math.log(3)                                  # divisé par √dim = √2 : il reste ln 3
+    with torch.no_grad():
+        model.candidate_query.weight.copy_(c * torch.tensor([[1.0, 0.0], [1.0, 0.0]]))    # W x = c (x_1, x_1)
+    x = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [5.0, 5.0]]])        # 2 clics, puis du padding (masqué)
+    mask = torch.tensor([[True, True, False]])
+    h = torch.tensor([[[1.0, 0.0], [0.0, 2.0]]])                    # 2 candidats
+
+    with torch.no_grad():
+        result = model.scores(x, mask, h)
+        model.candidate_attention = False
+        without = model.scores(x, mask, h)                          # u · h_n seulement
+    # candidat (1, 0) : softmax(ln 3, 0) = (3/4, 1/4)     -> u_n = (0,75 ; 0,25) -> + 1 × 0,75
+    # candidat (0, 2) : softmax(2 ln 3, 0) = (9/10, 1/10) -> u_n = (0,9 ; 0,1)   -> + 2 × 0,1
+    assert torch.allclose(result - without, torch.tensor([[0.75, 0.2]]), atol=1e-5)
+
+
+def attention_model(**kwargs):
+    torch.manual_seed(0)
+    return build_fastformer(NEWS, NEWS_INDEX, title_length=4, word_dim=12, dim=DIM, n_heads=HEADS,
+                            candidate_attention=True, **kwargs)
+
+
+def test_candidate_attention_historique_vide_et_padding():
+    model = attention_model().eval()
+    history, mask, candidates = batch()
+    with torch.no_grad():
+        scores = model(history, mask, candidates)
+        longer = torch.cat([history, torch.zeros(2, 4, dtype=torch.long)], dim=1)       # 4 places de padding en plus
+        assert torch.allclose(model(longer, longer != 0, candidates), scores, atol=1e-5)
+    assert scores[1].tolist() == [0, 0, 0]                          # historique vide : pas de NaN
+    assert scores[0].abs().min() > 0
+
+
+def test_candidate_attention_apprend_avec_le_reste():
+    model = attention_model()
+    model(*batch()).sum().backward()
+    assert model.candidate_query.weight.grad.abs().sum() > 0
+
+
+def test_candidate_attention_absente_par_defaut(tiny_bert_dir):
+    # les modèles enregistrés avant n'ont pas ce poids : ils doivent se recharger comme avant
+    for views in [{}, {"multi_view": True}]:
+        for titles in [{"word_dim": 12}, {"title_encoder": "bert", "bert_name": str(tiny_bert_dir)}]:
+            args = {"dim": DIM, "n_heads": HEADS, **views, **titles}
+            without = build_fastformer(NEWS, NEWS_INDEX, **args)
+            with_it = build_fastformer(NEWS, NEWS_INDEX, **args, candidate_attention=True)
+            assert set(with_it.state_dict()) - set(without.state_dict()) == {"candidate_query.weight"}
+            assert with_it.candidate_query.weight.shape == (DIM, DIM)
+
+
 def make_behaviors(n, seed=0):
     """n impressions de 6 candidats : N1 cliqué, les autres non (comme dans tests/test_train.py)."""
     rng = np.random.default_rng(seed)
@@ -434,6 +488,11 @@ def test_build_fastformer_avec_bert(tiny_bert_dir):
         scores = model(*batch())
     assert scores.shape == (2, 3)
     assert torch.isfinite(scores).all()
+
+
+def test_build_fastformer_avec_bert_et_un_prefixe(tiny_bert_dir):
+    model = bert_model(tiny_bert_dir, title_prefix="rain ")
+    assert model.news_words[1].tolist() == [2, 18, 5, 6, 7, 3]      # [CLS] rain dogs love parks [SEP]
 
 
 def test_build_fastformer_bert_sans_kernels_du_hub(tiny_bert_dir):

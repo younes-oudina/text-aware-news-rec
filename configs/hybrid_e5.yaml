@@ -1,0 +1,41 @@
+# Modèle hybride avec la nouvelle recette du texte (E5) et tous les signaux : uv run train --config configs/hybrid_e5.yaml
+# À lancer après configs/fastformer_e5_multi_view.yaml : il part de son dernier lancement, figé.
+# Score = a × texte + g × (b × popularité + c) + d × log(1 + vu) + e × lecteurs semblables, avec la porte
+# g = affichages / (affichages + 100).
+# Les mêmes réglages que hybrid_roberta_similar_readers.yaml, sauf le modèle de texte.
+# Partir d'une autre graine : --init-from <son dossier dans results/>.
+# Les 5 poids sont réappris ici, sur valid : ceux de la popularité en renfort (with_popularity), appris sur le train
+# avec le texte, n'ont servi qu'à l'entraînement.
+# Environ 45 minutes sur le CPU, 6 sur un GPU : presque tout le temps passe à lire les articles avec E5.
+model: hybrid
+init_from: fastformer_e5_multi_view   # son dernier lancement terminé (ou un dossier précis de results/)
+epochs: 5
+batch_size: 128
+lr: 0.01            # plus grand que dans les autres hybrides (0.003) : e doit aller de 0 à 6, les autres restent sous 1
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:
+  use_seen_today: true           # ajoute d × log(1 + vu)
+  use_similar_readers: true      # ajoute e × lecteurs semblables
+  # la popularité et la porte
+  gate_shown: 100                # nombre d'affichages qui ouvre la porte à moitié (g = 0,5)
+  memory_hours: 3                # mémoire du taux de clic récent : une impression vieille de 3 h compte pour 0,37
+  delay_hours: 0.5               # un clic n'est connu que 30 minutes après l'affichage ; le même délai pour tous
+  # le modèle de texte et ses réglages, les mêmes que dans configs/fastformer_e5_multi_view.yaml
+  text_model: fastformer_e5_multi_view
+  bert_name: intfloat/e5-base-v2
+  title_prefix: "query: "
+  title_length: 34
+  candidate_attention: true
+  bert_trainable_layers: 2
+  bert_cache: false              # chaque article n'est lu qu'une fois : pas besoin du cache
+  use_abstract: false
+  use_category: true
+  use_subcategory: true
+  category_dim: 100
+  dim: 256
+  n_heads: 16

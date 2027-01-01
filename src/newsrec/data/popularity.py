@@ -25,8 +25,8 @@ taux remonte d'un coup. Les affichages qui précèdent un clic semblent avoir é
     data.valid["times_shown"][0]
     data.valid["seen_today"][0]
 
-C'est ce qu'il faut en plus au modèle hybride (models/hybrid.py) ; uv run train et uv run test l'ajoutent
-eux-mêmes.
+C'est ce qu'il faut en plus au modèle hybride (models/hybrid.py), et à un modèle de texte entraîné avec la popularité
+en renfort (--with-popularity) ; uv run train et uv run test l'ajoutent eux-mêmes.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ import numpy as np
 from newsrec.data.mind import MindData
 
 POPULARITY_COLUMNS = ["popularity", "times_shown", "seen_today"]    # les colonnes ajoutées : un nombre par candidat
+SIGNAL_COLUMNS = POPULARITY_COLUMNS + ["similar_readers"]           # et celle de data/similar_readers.py
 MEMORY_HOURS = 3.0    # mémoire du taux récent : plus elle est courte, plus vite les vieux clics sont oubliés
 DELAY_HOURS = 0.5     # un clic n'est connu que 30 minutes après l'affichage
 SMOOTHING = 20        # affichages fictifs au taux moyen : un article peu affiché reste près de la moyenne

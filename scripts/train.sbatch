@@ -18,14 +18,17 @@
 #
 #   curl -LsSf https://astral.sh/uv/install.sh | sh    # uv, s'il n'est pas déjà installé
 #   bash scripts/download_data.sh                       # MIND-small dans data/small/
-#   bash scripts/train.sbatch --setup                   # .venv-gpu (PyTorch avec CUDA), MiniLM, BERT et RoBERTa
+#   bash scripts/train.sbatch --setup                   # .venv-gpu (PyTorch avec CUDA), MiniLM, BERT, RoBERTa et E5
 #
 # Les mêmes deux étapes avec BERT-base : configs/fastformer_bert_frozen.yaml, puis fastformer_bert.yaml ;
 # avec RoBERTa-base, une seule étape : configs/fastformer_roberta.yaml (titre seul) ou
-# configs/fastformer_roberta_multi_view.yaml (titre + catégorie + sous-catégorie).
+# configs/fastformer_roberta_multi_view.yaml (titre + catégorie + sous-catégorie) ; la nouvelle recette, avec E5,
+# en une seule étape aussi : configs/fastformer_e5_multi_view.yaml (environ 2 h sur une Tesla P100).
 # Texte + popularité récente, une fois fastformer_minilm_multi_view entraîné : configs/hybrid.yaml ;
 # avec RoBERTa, une fois fastformer_roberta_multi_view entraîné : configs/hybrid_roberta.yaml, ou
-# configs/hybrid_roberta_seen_today.yaml (avec, en plus, « déjà montré à cet utilisateur aujourd'hui »).
+# configs/hybrid_roberta_seen_today.yaml (avec, en plus, « déjà montré à cet utilisateur aujourd'hui »), ou
+# configs/hybrid_roberta_similar_readers.yaml (avec, en plus encore, « lecteurs semblables ») ; les mêmes signaux avec
+# E5, une fois fastformer_e5_multi_view entraîné : configs/hybrid_e5.yaml.
 # Si .venv-gpu existe déjà, télécharger seulement les modèles de langue, sans toucher à l'environnement :
 #
 #   bash scripts/train.sbatch --download
@@ -58,8 +61,8 @@ fi
 download_models() {
     .venv-gpu/bin/python -c "
 from transformers import AutoModel, AutoTokenizer
-from newsrec.models import BERT_NAME, MINILM_NAME, ROBERTA_NAME
-for name in [MINILM_NAME, BERT_NAME, ROBERTA_NAME]:
+from newsrec.models import BERT_NAME, E5_NAME, MINILM_NAME, ROBERTA_NAME
+for name in [MINILM_NAME, BERT_NAME, ROBERTA_NAME, E5_NAME]:
     AutoTokenizer.from_pretrained(name)
     AutoModel.from_pretrained(name)
     print('téléchargé :', name)"

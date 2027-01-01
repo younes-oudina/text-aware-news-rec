@@ -20,15 +20,16 @@ from torch.utils.data import DataLoader
 
 import newsrec.train
 from newsrec.data.mind import MIND_DIRS, MindData
+from newsrec.data.popularity import add_popularity
 from newsrec.data.sampling import TrainDataset
 from newsrec.device import model_device
 from newsrec.evaluate import evaluate_model, model_scores, train_clicks
 from newsrec.metrics import METRICS
 from newsrec.models import HybridModel, PopularityModel, SubcategoryModel
-from newsrec.models.fastformer import (BERT_NAME, MINILM_NAME, ROBERTA_NAME, BertTitleEncoder,
+from newsrec.models.fastformer import (BERT_NAME, E5_NAME, MINILM_NAME, ROBERTA_NAME, BertTitleEncoder,
                                        MultiViewEncoder)
-from newsrec.train import (CONFIGS_DIR, MODELS, build_model, data_for_model, evaluate_run, find_run, fit,
-                           load_model, main, param_groups, read_config, run_test, save_run, softmax_loss,
+from newsrec.train import (CONFIGS_DIR, MODELS, POPULARITY_LR, build_model, data_for_model, evaluate_run, find_run,
+                           fit, load_model, main, param_groups, read_config, run_test, save_run, softmax_loss,
                            train_one_epoch)
 
 NEWS_INDEX = {f"N{i}": i for i in range(1, 7)}
@@ -260,6 +261,110 @@ def test_fit_arret_anticipe_reprise_comme_sans_coupure(monkeypatch, tmp_path):
     again = fit_with_patience(checkpoint=checkpoint)
     pd.testing.assert_frame_equal(again, full)
 
+
+# --- lr_decay : les pas descendent jusqu'à 0 ------------------------------------------------
+
+def record_rates(monkeypatch):
+    """Note les pas d'Adam à chaque batch (un par groupe de poids), sans rien changer à l'entraînement."""
+    rates = []
+    step = torch.optim.Adam.step
+
+    def recorded_step(optimizer, *args, **kwargs):
+        rates.append([group["lr"] for group in optimizer.param_groups])
+        return step(optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.Adam, "step", recorded_step)
+    return rates
+
+
+def test_fit_lr_decay_les_pas_descendent_en_ligne_droite(monkeypatch):
+    rates = record_rates(monkeypatch)
+    args = {"epochs": 2, "batch_size": 8, "lr": 0.6, "verbose": False}
+    fit(BiasModel(), make_behaviors(20), None, NEWS_INDEX, **args, lr_decay=True)
+    # 20 clics par paquets de 8 : 3 batchs par époque, 6 en tout ; après k batchs, 0,6 × (1 - k / 6)
+    assert [rate for rate, in rates] == pytest.approx([0.6, 0.5, 0.4, 0.3, 0.2, 0.1])
+
+    rates.clear()
+    fit(BiasModel(), make_behaviors(20), None, NEWS_INDEX, **args)
+    assert [rate for rate, in rates] == [0.6] * 6                # sans lr_decay : toujours le même pas
+
+
+def test_fit_lr_decay_garde_la_derniere_epoque(monkeypatch):
+    aucs = iter([0.6, 0.8, 0.7])                                 # la meilleure sur valid : l'époque 2
+    weights = []
+
+    def fake_evaluate_model(model, behaviors, news_index, **kwargs):
+        weights.append(model.bias.weight.detach().clone())
+        auc = next(aucs)
+        return pd.DataFrame({m: [auc] for m in METRICS + ["impressions"]}, index=["tous"])
+
+    monkeypatch.setattr("newsrec.train.evaluate_model", fake_evaluate_model)
+    model = BiasModel()
+    history = fit(model, make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX, epochs=3, batch_size=8,
+                  lr=0.1, lr_decay=True, verbose=False)
+    assert history["AUC"].tolist() == [0.6, 0.8, 0.7]
+    assert torch.equal(model.bias.weight, weights[2])            # les poids de l'époque 3
+    assert not torch.equal(model.bias.weight, weights[1])
+
+
+def test_lr_decay_et_patience_ne_vont_pas_ensemble(monkeypatch, tmp_path, capsys):
+    with pytest.raises(ValueError, match="patience"):
+        fit(BiasModel(), make_behaviors(20), None, NEWS_INDEX, lr_decay=True, patience=2)
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path / "runs", "--lr-decay", "--patience", "2")
+    assert "pas de --patience" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()                      # rien n'a été lancé
+
+
+# --- with_popularity : la popularité en renfort pendant l'entraînement ------------------------
+
+def with_signals(behaviors, popularity_n1):
+    """Les colonnes de la popularité, écrites à la main : popularity_n1 pour N1, l'opposé pour les autres articles."""
+    popularity = [np.array([popularity_n1 if c == "N1" else -popularity_n1 for c in candidates], dtype=np.float32)
+                  for candidates in behaviors["candidates"]]
+    return behaviors.assign(popularity=popularity, times_shown=[np.full(len(p), 900.0) for p in popularity],
+                            seen_today=[np.zeros(len(p)) for p in popularity])
+
+
+def test_fit_with_popularity_le_modele_n_apprend_que_le_reste():
+    # N1 est toujours cliqué, et sa popularité le dit déjà : le modèle a moins à apprendre
+    train = with_signals(make_behaviors(20), popularity_n1=10)
+    weights = {}
+    for with_popularity in [False, True]:
+        model = BiasModel()
+        fit(model, train, None, NEWS_INDEX, epochs=20, batch_size=8, lr=0.1, with_popularity=with_popularity,
+            verbose=False)
+        weights[with_popularity] = model.bias.weight[NEWS_INDEX["N1"]].item()
+    assert 0 < weights[True] < 0.8 * weights[False]
+
+
+def test_fit_with_popularity_evalue_et_garde_le_modele_seul():
+    # dans valid, la popularité dit le contraire du train : si elle comptait, l'AUC serait 0
+    train = with_signals(make_behaviors(20), popularity_n1=2)
+    valid = with_signals(make_behaviors(10, seed=1), popularity_n1=-2)
+    model = BiasModel()
+    history = fit(model, train, valid, NEWS_INDEX, epochs=2, batch_size=8, lr=1e-4, with_popularity=True,
+                  verbose=False)
+    assert history["AUC"].tolist() == [1.0, 1.0]
+    assert set(model.state_dict()) == {"bias.weight"}            # les 3 poids de la popularité ne sont pas gardés
+
+
+def test_fit_with_popularity_ses_poids_ont_leur_propre_pas(monkeypatch):
+    rates = record_rates(monkeypatch)
+    train = with_signals(make_behaviors(20), popularity_n1=2)
+    fit(small_minilm(), train, None, NEWS_INDEX, epochs=1, batch_size=10, lr=0.6, bert_lr=0.06, lr_decay=True,
+        with_popularity=True, verbose=False)
+    # 2 batchs : les pas de départ, puis la moitié ; dans l'ordre : MiniLM, le reste du modèle, la popularité
+    assert POPULARITY_LR == 0.01
+    assert rates == [pytest.approx([0.06, 0.6, 0.01]), pytest.approx([0.03, 0.3, 0.005])]
+
+
+def test_fit_with_popularity_sans_les_colonnes_message_clair():
+    with pytest.raises(ValueError, match="add_popularity"):
+        fit(BiasModel(), make_behaviors(20), None, NEWS_INDEX, epochs=1, with_popularity=True, verbose=False)
+
+
+# --- les barres de progression --------------------------------------------------------------
 
 def test_fit_affiche_une_barre_par_epoque(capsys):
     fit(BiasModel(), make_behaviors(20), make_behaviors(10, seed=1), NEWS_INDEX,
@@ -509,8 +614,8 @@ def test_fit_ecrit_un_point_de_reprise_apres_chaque_epoque(tmp_path):
     state = torch.load(checkpoint)
     assert state["epoch"] == 2
     assert len(state["rows"]) == 2
-    assert set(state) == {"epoch", "model", "optimizer", "rows", "best_auc", "best_state", "bad_epochs",
-                          "rng"}
+    assert set(state) == {"epoch", "model", "optimizer", "scheduler", "rows", "best_auc", "best_state",
+                          "bad_epochs", "rng"}
 
 
 def test_fit_reprend_apres_une_coupure_comme_sans_coupure(monkeypatch, tmp_path):
@@ -528,6 +633,29 @@ def test_fit_reprend_apres_une_coupure_comme_sans_coupure(monkeypatch, tmp_path)
     nn.init.normal_(model.bias.weight)                          # nouveau départ : poids différents
     history = fit_small(model, epochs=4, checkpoint=checkpoint) # reprise à l'époque 3
 
+    pd.testing.assert_frame_equal(history, history_reference)
+    assert torch.equal(model.bias.weight, reference.bias.weight)
+
+
+def test_fit_reprise_comme_sans_coupure_avec_lr_decay_et_with_popularity(monkeypatch, tmp_path):
+    data = add_popularity(make_data(), NEWS_INDEX)
+
+    def run(model, checkpoint=None):
+        return fit(model, data.train, data.valid, NEWS_INDEX, epochs=4, batch_size=8, lr=0.1, seed=3, verbose=False,
+                   checkpoint=checkpoint, lr_decay=True, with_popularity=True)
+
+    reference = BiasModel()
+    history_reference = run(reference)                          # sans coupure
+
+    checkpoint = tmp_path / "checkpoint.pt"
+    cut_at_evaluation(monkeypatch, 3)                           # coupé pendant l'époque 3
+    with pytest.raises(KeyboardInterrupt):
+        run(BiasModel(), checkpoint)
+    monkeypatch.undo()
+
+    model = BiasModel()
+    nn.init.normal_(model.bias.weight)                          # nouveau départ : poids différents
+    history = run(model, checkpoint)                            # reprise à l'époque 3, avec les pas déjà descendus
     pd.testing.assert_frame_equal(history, history_reference)
     assert torch.equal(model.bias.weight, reference.bias.weight)
 
@@ -605,6 +733,11 @@ def test_read_config_fichier_vide(tmp_path):
     assert read_config(write_config(tmp_path / "c.yaml", "")) == ([], {})
 
 
+def test_read_config_une_option_sans_valeur(tmp_path):
+    path = write_config(tmp_path / "c.yaml", "lr_decay: true\nwith_popularity: false\nepochs: 3\n")
+    assert read_config(path) == (["--lr-decay", "--epochs", "3"], {})       # true : l'option ; false : rien
+
+
 def test_main_avec_config(monkeypatch, tmp_path):
     path = write_config(tmp_path / "c.yaml", "epochs: 2\nlr: 0.1\nbatch_size: 8\n"
                                              "model_args:\n  dim: 4\n")
@@ -667,7 +800,8 @@ CONFIG_FILES = [path for path in sorted(CONFIGS_DIR.glob("*.yaml")) if path.read
 def save_text_run(run_dir, name, model_args):
     """Un lancement du modèle de texte `name`, avec les réglages qu'un modèle hybride a pour lui."""
     text_args = {key: value for key, value in model_args.items()
-                 if key not in ["text_model", "gate_shown", "memory_hours", "delay_hours", "use_seen_today"]}
+                 if key not in ["text_model", "gate_shown", "memory_hours", "delay_hours", "use_seen_today",
+                                "use_similar_readers"]}
     model = build_model(name, make_data(), NEWS_INDEX, **text_args)
     return save_run(run_dir, {"model": name, "model_args": text_args}, model)
 
@@ -715,6 +849,43 @@ def test_main_patience(monkeypatch, tmp_path):
     assert read_run_config(run_dir)["patience"] == 2
     run_dir = run_main(monkeypatch, tmp_path / "sans", "--epochs", "1", "--batch-size", "8")[0]
     assert read_run_config(run_dir)["patience"] is None          # sans l'option : pas d'arrêt anticipé
+
+
+def test_main_lr_decay_et_with_popularity(monkeypatch, tmp_path):
+    options = ["--epochs", "2", "--lr", "0.1", "--batch-size", "8"]
+    run_dir = run_main(monkeypatch, tmp_path / "avec", *options, "--lr-decay", "--with-popularity")[0]
+    config = read_run_config(run_dir)
+    assert config["lr_decay"] is True and config["with_popularity"] is True
+
+    # le même entraînement, avec fit : les deux options sont bien arrivées, et les colonnes de la popularité aussi
+    data = add_popularity(make_data(), NEWS_INDEX)
+    torch.manual_seed(0)
+    model = build_model("subcategory", data, NEWS_INDEX)
+    fit(model, data.train, data.valid, NEWS_INDEX, epochs=2, lr=0.1, batch_size=8, lr_decay=True, with_popularity=True,
+        verbose=False)
+    saved = torch.load(run_dir / "model.pt")
+    assert set(saved) == set(model.state_dict())
+    assert all(torch.equal(saved[key], value) for key, value in model.state_dict().items())
+
+    without = run_main(monkeypatch, tmp_path / "sans", *options)[0]
+    config = read_run_config(without)
+    assert config["lr_decay"] is False and config["with_popularity"] is False       # par défaut : ni l'un ni l'autre
+    assert not torch.equal(torch.load(without / "model.pt")["subcat.weight"], saved["subcat.weight"])
+
+
+def test_main_lr_decay_et_with_popularity_interrompu_puis_resume(monkeypatch, tmp_path):
+    options = ["--epochs", "3", "--lr", "0.1", "--batch-size", "8", "--lr-decay", "--with-popularity"]
+    complete = run_main(monkeypatch, tmp_path / "complet", *options)[0]
+    cut_at_evaluation(monkeypatch, 2)                                  # coupé pendant l'époque 2
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, tmp_path / "coupe", *options)
+    run_dir = list((tmp_path / "coupe").iterdir())[0]
+    monkeypatch.undo()
+    run_main(monkeypatch, tmp_path / "coupe", "--resume", str(run_dir))      # les deux options : dans config.json
+    for name in ["history.csv", "valid.csv"]:
+        assert (run_dir / name).read_text() == (complete / name).read_text()
+    assert torch.equal(torch.load(run_dir / "model.pt")["subcat.weight"],
+                       torch.load(complete / "model.pt")["subcat.weight"])
 
 
 def test_main_weight_decay(monkeypatch, tmp_path):
@@ -906,6 +1077,31 @@ def test_build_model_fastformer_roberta_multi_view_roberta_et_les_trois_vues(mon
     assert model.bert_cache
     trained = [any(p.requires_grad for p in layer.parameters()) for layer in encoder.title_encoder.bert.encoder.layer]
     assert trained == [False, True, True]                                   # les 2 dernières couches
+
+
+def test_build_model_fastformer_e5_multi_view_e5_son_prefixe_et_l_attention_guidee(monkeypatch, tmp_path,
+                                                                                   tiny_bert_dir):
+    # un autre modèle que MiniLM pour E5, pour voir lequel est chargé (hidden 8 et 16)
+    from transformers import AutoTokenizer, BertConfig, BertModel
+    other = tmp_path / "other"
+    AutoTokenizer.from_pretrained(tiny_bert_dir).save_pretrained(other)
+    BertModel(BertConfig(vocab_size=21, hidden_size=8, num_hidden_layers=3, num_attention_heads=2,
+                         intermediate_size=16, max_position_embeddings=64),
+              add_pooling_layer=False).save_pretrained(other)
+    monkeypatch.setattr("newsrec.train.E5_NAME", str(other))
+
+    model = build_model("fastformer_e5_multi_view", make_data(), NEWS_INDEX, dim=8, n_heads=2)
+    encoder = model.news_encoder
+    assert isinstance(encoder, MultiViewEncoder)
+    assert encoder.title_encoder.bert.config.hidden_size == 8               # E5, pas MiniLM (16)
+    assert (encoder.use_abstract, encoder.use_category, encoder.use_subcategory) == (False, True, True)
+    assert model.bert_cache and model.candidate_attention
+    trained = [any(p.requires_grad for p in layer.parameters()) for layer in encoder.title_encoder.bert.encoder.layer]
+    assert trained == [False, True, True]                                   # les 2 dernières couches
+
+    # « query: » devant le titre (deux mots inconnus du petit tokenizer : 1), et 2 tokens de plus par titre
+    assert model.news_words.shape == (len(NEWS_INDEX) + 1, 34 + 1 + 1)      # titre | catégorie | sous-catégorie
+    assert model.news_words[1, :8].tolist() == [2, 1, 1, 5, 6, 7, 3, 0]     # [CLS] query : dogs love parks [SEP]
 
 
 def test_param_groups_multi_view_les_categories_ont_le_lr_normal():
@@ -1118,6 +1314,26 @@ def test_yaml_roberta_multi_view_comme_minilm_multi_view_sauf_le_modele_de_langu
     assert roberta == minilm                                 # l'écart entre les deux vient du modèle de langue
 
 
+def test_yaml_e5_multi_view_comme_roberta_multi_view_sauf_la_nouvelle_recette():
+    e5, roberta = [yaml.safe_load((CONFIGS_DIR / f"fastformer_{f}_multi_view.yaml").read_text(encoding="utf-8"))
+                   for f in ["e5", "roberta"]]
+    assert E5_NAME == "intfloat/e5-base-v2"
+    assert (e5.pop("model"), roberta.pop("model")) == ("fastformer_e5_multi_view", "fastformer_roberta_multi_view")
+
+    # 1. E5, avec son préfixe (2 tokens de plus par titre), et l'attention guidée par le candidat
+    text = {key: e5["model_args"].pop(key) for key in ["bert_name", "title_prefix", "title_length",
+                                                       "candidate_attention"]}
+    assert text == {"bert_name": E5_NAME, "title_prefix": "query: ", "title_length": 34, "candidate_attention": True}
+    roberta["model_args"].pop("bert_name")
+    assert roberta["model_args"].pop("title_length") == 34 - 2
+
+    # 2. l'entraînement : la popularité en renfort, et des pas qui descendent pendant 3 époques, sans patience
+    recipe = {key: e5.pop(key) for key in ["epochs", "lr_decay", "with_popularity"]}
+    assert recipe == {"epochs": 3, "lr_decay": True, "with_popularity": True}
+    assert (roberta.pop("epochs"), roberta.pop("patience")) == (8, 3)
+    assert e5 == roberta                                     # tout le reste est pareil
+
+
 # --- le modèle hybride : texte (figé) + popularité, avec une porte -----------------------------
 
 TEXT_ARGS = {"word_dim": 12, "dim": 8, "n_heads": 2}      # un petit Fastformer comme modèle de texte
@@ -1169,11 +1385,25 @@ def test_main_hybrid_apprend_sur_valid_les_autres_modeles_sur_le_train(monkeypat
     assert received == [(10, 10), (20, 10)]                              # make_data : 20 impressions de train, 10 de valid
 
 
-@pytest.mark.parametrize("use_seen_today", [False, True])
-def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path, use_seen_today):
-    model_args = {"text_model": "fastformer", "gate_shown": 5, "memory_hours": 6, "delay_hours": 1, **TEXT_ARGS}
-    if use_seen_today:                                               # sinon le réglage n'est pas écrit, comme avant
-        model_args["use_seen_today"] = True
+def make_data_by_reader():
+    """make_data(), mais chaque lecteur a son historique et son article préféré, qu'il clique à chaque fois."""
+    tastes = {"U0": (["N2"], "N1"), "U1": (["N3"], "N4"), "U2": (["N5"], "N6")}
+    data = make_data()
+    frames = {}
+    for name in ["train", "valid", "test"]:
+        df = getattr(data, name)
+        frames[name] = df.assign(history=[tastes[user][0] for user in df["user_id"]],
+                                 labels=[[int(c == tastes[user][1]) for c in candidates]
+                                         for user, candidates in zip(df["user_id"], df["candidates"])])
+    return data._replace(**frames)
+
+
+@pytest.mark.parametrize("signals", [[], ["use_seen_today"], ["use_seen_today", "use_similar_readers"]])
+def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path, signals):
+    by_reader = make_data_by_reader()                                # avec make_data, tous les lecteurs se ressemblent
+    monkeypatch.setattr(sys.modules[__name__], "make_data", lambda: by_reader)
+    model_args = {"text_model": "fastformer", "gate_shown": 5, "memory_hours": 6, "delay_hours": 1, **TEXT_ARGS,
+                  **{signal: True for signal in signals}}            # [] : aucun réglage écrit, comme les premiers
     _, run_dir = run_hybrid(monkeypatch, tmp_path, "--test", model_args=model_args)
     valid = pd.read_csv(run_dir / "valid.csv", index_col=0)
     expected = pd.read_csv(run_dir / "test.csv", index_col=0)
@@ -1182,7 +1412,10 @@ def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path
     model = load_model(run_dir, data, NEWS_INDEX)
     assert isinstance(model, HybridModel)
     assert (model.gate_shown, model.memory_hours, model.delay_hours) == (5, 6, 1)
-    assert model.use_seen_today == use_seen_today == ("seen_weight" in torch.load(run_dir / "model.pt"))
+    weights = torch.load(run_dir / "model.pt")
+    assert model.use_seen_today == ("use_seen_today" in signals) == ("seen_weight" in weights)
+    assert model.use_similar_readers == ("use_similar_readers" in signals) == ("similar_weight" in weights)
+    assert weights.get("similar_weight", 1) != 0                     # appris : la colonne n'est pas que des 0
     data = data_for_model(model, data, NEWS_INDEX)
     again = evaluate_model(model, data.valid, NEWS_INDEX, train_clicks(data.train), desc=None)
     assert again["AUC"].tolist() == pytest.approx(valid["AUC"].tolist(), nan_ok=True)
@@ -1199,6 +1432,13 @@ def test_main_hybrid_sans_init_from_message_clair(monkeypatch, tmp_path, capsys)
     assert not (tmp_path / "runs").exists()                              # rien n'a été lancé
 
 
+def test_main_hybrid_refuse_with_popularity(monkeypatch, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run_hybrid(monkeypatch, tmp_path, "--with-popularity")
+    assert "hybrid a déjà la popularité" in capsys.readouterr().err
+    assert [run.name for run in (tmp_path / "runs").iterdir()] == ["fastformer_20270101-000000"]   # rien n'a été lancé
+
+
 def test_main_hybrid_interrompu_puis_resume(monkeypatch, tmp_path):
     _, complete = run_hybrid(monkeypatch, tmp_path / "complet", epochs=3)
     cut_at_evaluation(monkeypatch, 2)                                    # coupé pendant l'époque 2
@@ -1213,10 +1453,13 @@ def test_main_hybrid_interrompu_puis_resume(monkeypatch, tmp_path):
         assert torch.equal(a[key], b[key])                               # comme sans coupure
 
 
-@pytest.mark.parametrize("name, expected", [("hybrid", "fastformer_minilm_multi_view"),
-                                            ("hybrid_roberta", "fastformer_roberta_multi_view"),
-                                            ("hybrid_roberta_seen_today", "fastformer_roberta_multi_view")])
-def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages(name, expected):
+@pytest.mark.parametrize("name, expected, signals", [
+    ("hybrid", "fastformer_minilm_multi_view", []),
+    ("hybrid_roberta", "fastformer_roberta_multi_view", []),
+    ("hybrid_roberta_seen_today", "fastformer_roberta_multi_view", ["use_seen_today"]),
+    ("hybrid_roberta_similar_readers", "fastformer_roberta_multi_view", ["use_seen_today", "use_similar_readers"]),
+    ("hybrid_e5", "fastformer_e5_multi_view", ["use_seen_today", "use_similar_readers"])])
+def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages(name, expected, signals):
     hybrid = yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
     args = hybrid["model_args"]
     text_model = args.pop("text_model")
@@ -1225,7 +1468,7 @@ def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages(name, expected):
     assert hybrid["max_history"] == text["max_history"]
     popularity = {key: args.pop(key) for key in ["gate_shown", "memory_hours", "delay_hours"]}
     assert popularity == {"gate_shown": 100, "memory_hours": 3, "delay_hours": 0.5}
-    assert args.pop("use_seen_today", False) == (name == "hybrid_roberta_seen_today")
+    assert [key for key in ["use_seen_today", "use_similar_readers"] if args.pop(key, False)] == signals
     assert args.pop("bert_cache") is False and text["model_args"].pop("bert_cache") is True
     assert args == text["model_args"]                                    # sinon, ses poids ne se rechargent pas
 
@@ -1235,3 +1478,24 @@ def test_yaml_hybrid_roberta_seen_today_ne_change_que_ce_reglage():
                for name in ["hybrid_roberta", "hybrid_roberta_seen_today"]}
     assert configs["hybrid_roberta_seen_today"]["model_args"].pop("use_seen_today") is True
     assert configs["hybrid_roberta_seen_today"] == configs["hybrid_roberta"]   # l'écart entre les deux vient de lui
+
+
+def test_yaml_hybrid_roberta_similar_readers_ce_reglage_et_un_plus_grand_pas():
+    similar, seen = [yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
+                     for name in ["hybrid_roberta_similar_readers", "hybrid_roberta_seen_today"]]
+    assert similar["model_args"].pop("use_similar_readers") is True
+    # son poids va de 0 à 6, les autres restent sous 1 : avec les pas d'avant, il n'arrive qu'à mi-chemin
+    assert (similar.pop("lr"), similar.pop("epochs")) == (0.01, 5)
+    assert (seen.pop("lr"), seen.pop("epochs")) == (0.003, 3)
+    assert similar == seen
+
+
+def test_yaml_hybrid_e5_comme_hybrid_roberta_similar_readers_sauf_le_texte():
+    e5, roberta = [yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
+                   for name in ["hybrid_e5", "hybrid_roberta_similar_readers"]]
+    for settings in (e5, roberta):                           # les réglages du texte : vérifiés plus haut, avec son YAML
+        text = settings.pop("init_from")
+        assert settings["model_args"].pop("text_model") == text
+        for key in yaml.safe_load((CONFIGS_DIR / f"{text}.yaml").read_text(encoding="utf-8"))["model_args"]:
+            settings["model_args"].pop(key)
+    assert e5 == roberta                                     # les mêmes signaux, et le même entraînement

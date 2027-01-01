@@ -34,6 +34,15 @@ use_abstract=False enlève l'abstract, use_subcategory=True ajoute la sous-caté
 fastformer_minilm_multi_view_frozen et fastformer_minilm_multi_view : titre lu par MiniLM + catégorie
 + sous-catégorie, sans l'abstract, avec les deux mêmes étapes que fastformer_minilm.
 fastformer_roberta_multi_view : les mêmes vues avec RoBERTa-base, en une seule étape.
+fastformer_e5_multi_view : les mêmes vues avec E5-base (E5_NAME), un BERT-base entraîné à rapprocher les textes qui
+parlent de la même chose (Wang et al., 2022, arXiv:2212.03533), et avec candidate_attention=True.
+
+Avec candidate_attention=True, chaque candidat choisit en plus les clics qui lui ressemblent, comme dans DIN (Zhou et
+al., 2018, *Deep Interest Network for Click-Through Rate Prediction*, KDD, arXiv:1706.06978) :
+
+    a_i = softmax_i(h_n · W x_i / √dim)        x_i : le vecteur du i-ème clic de l'historique
+    u_n = Σ a_i x_i                            l'utilisateur, vu par le candidat n
+    score(u, n) = u · h_n + u_n · h_n
 
     uv run train --config configs/fastformer.yaml          # GloVe (scripts/download_glove.sh)
     uv run train --config configs/fastformer_minilm_frozen.yaml   # MiniLM-L12 figé (1re étape)
@@ -45,6 +54,7 @@ fastformer_roberta_multi_view : les mêmes vues avec RoBERTa-base, en une seule 
     uv run train --config configs/fastformer_minilm_multi_view_frozen.yaml   # MiniLM + catégorie + sous-catégorie
     uv run train --config configs/fastformer_minilm_multi_view.yaml   # puis ses 2 dernières couches ajustées
     uv run train --config configs/fastformer_roberta_multi_view.yaml   # RoBERTa + catégorie + sous-catégorie (GPU)
+    uv run train --config configs/fastformer_e5_multi_view.yaml   # E5 + les mêmes vues, popularité en renfort (GPU)
 
     model = build_fastformer(data.news, news_index, glove_path="data/glove/glove.6B.300d.txt")
     scores = model(history, history_mask, candidates)        # (B, C), comme les autres modèles
@@ -69,6 +79,7 @@ BERT_ABSTRACT_LENGTH = 64               # tokens BERT par abstract : 68 % des ab
 MINILM_NAME = "sentence-transformers/all-MiniLM-L12-v2"   # MiniLM-L12 : 12 couches de 384, 33 M de paramètres
 BERT_NAME = "bert-base-uncased"         # BERT-base : 12 couches de 768, 110 M de paramètres
 ROBERTA_NAME = "roberta-base"           # RoBERTa-base : 12 couches de 768, 125 M de paramètres
+E5_NAME = "intfloat/e5-base-v2"         # E5-base : 12 couches de 768, 110 M de paramètres, comme BERT-base
 CACHE_BATCH_SIZE = 512                  # titres passés ensemble dans BERT pour remplir le cache
 
 
@@ -358,15 +369,19 @@ class FastformerModel(nn.Module):
     """score(u, n) = u · h_n, avec h_n = news_encoder(titre de n) et u = UserEncoder(titres de l'historique).
 
     news_words : (n_articles + 1, L), les numéros des mots (ou des tokens BERT) de chaque titre ;
-    news_encoder : TitleEncoder (GloVe + Fastformer), BertTitleEncoder ou MultiViewEncoder, (…, L) -> (…, dim).
+    news_encoder : TitleEncoder (GloVe + Fastformer), BertTitleEncoder ou MultiViewEncoder, (…, L) -> (…, dim) ;
+    candidate_attention=True : + u_n · h_n, avec u_n les clics qui ressemblent le plus au candidat n.
     """
 
     def __init__(self, news_words: torch.Tensor, news_encoder: nn.Module, dim: int = 256,
-                 n_heads: int = 16, bert_cache: bool = False):
+                 n_heads: int = 16, bert_cache: bool = False, candidate_attention: bool = False):
         super().__init__()
         self.register_buffer("news_words", news_words)   # suit le modèle sur le CPU ou le GPU
         self.news_encoder = news_encoder
         self.user_encoder = UserEncoder(dim, n_heads)
+        self.candidate_attention = candidate_attention
+        if candidate_attention:
+            self.candidate_query = nn.Linear(dim, dim, bias=False)   # W : pour comparer un clic et un candidat
 
         # bert_cache (titres lus par BertTitleEncoder) : la sortie des couches figées de BERT pour chaque article,
         # calculée au premier appel ; pas dans model.pt (persistent=False), on la recalcule au chargement
@@ -393,9 +408,20 @@ class FastformerModel(nn.Module):
 
     def forward(self, history: torch.Tensor, history_mask: torch.Tensor,
                 candidates: torch.Tensor) -> torch.Tensor:
-        u = self.user(history, history_mask)           # (B, dim)
+        x = self.news_vectors(history)                 # (B, N, dim)
         h = self.news_vectors(candidates)              # (B, C, dim)
+        return self.scores(x, history_mask, h)
+
+    def scores(self, x: torch.Tensor, history_mask: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        """Les scores (B, C) à partir des vecteurs des clics, x (B, N, dim), et des candidats, h (B, C, dim)."""
+        u = self.user_encoder(x, history_mask)         # (B, dim)
         scores = (h * u.unsqueeze(1)).sum(dim=-1)      # (B, C) : u · h_n pour chaque candidat
+        if self.candidate_attention:
+            q = self.candidate_query(x)                                # (B, N, dim) : W x_i
+            a = h @ q.transpose(1, 2) / h.shape[-1] ** 0.5             # (B, C, N) : chaque candidat face à chaque clic
+            a = masked_softmax(a, history_mask.unsqueeze(1), dim=-1)   # somme 1 sur les clics
+            u_n = a @ x                                                # (B, C, dim) : l'utilisateur vu par le candidat
+            scores = scores + (h * u_n).sum(dim=-1)                    # + u_n · h_n
         return scores
 
 
@@ -405,7 +431,8 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
                      word_dim: int = 300, dim: int = 256, n_heads: int = 16, dropout: float = 0.2,
                      multi_view: bool = False, abstract_length: int | None = None,
                      use_abstract: bool = True, use_category: bool = True, use_subcategory: bool = False,
-                     category_dim: int = 100, bert_cache: bool = False, seed: int = 0) -> FastformerModel:
+                     category_dim: int = 100, bert_cache: bool = False, seed: int = 0,
+                     candidate_attention: bool = False, title_prefix: str = "") -> FastformerModel:
     """Prépare les titres et l'encodeur des articles, puis crée le modèle.
 
     title_encoder = "glove" (le schéma) : GloVe + Fastformer titre, title_length mots par titre
@@ -416,6 +443,8 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
     ou tokens BERT, 64), la catégorie si use_category et la sous-catégorie si use_subcategory, comme
     NAML ; avec BERT, les deux textes passent par le même BERT.
     bert_cache = True (BERT, sans la vue abstract) : la sortie des couches figées est calculée une seule fois.
+    candidate_attention = True : chaque candidat choisit en plus les clics qui lui ressemblent (FastformerModel).
+    title_prefix (BERT) : un texte placé devant chaque titre, "query: " pour E5.
     """
     if bert_cache and (title_encoder != "bert" or (multi_view and use_abstract)):
         raise ValueError("bert_cache ne marche qu'avec title_encoder='bert', sans la vue abstract")
@@ -441,7 +470,7 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
         # 3. l'encodeur des titres
         news_encoder = TitleEncoder(word_vectors, dim, n_heads, dropout)
         if not multi_view:
-            return FastformerModel(title_words, news_encoder, dim, n_heads)
+            return FastformerModel(title_words, news_encoder, dim, n_heads, candidate_attention=candidate_attention)
 
         # 4. multi-vues : l'abstract, avec son encodeur mais les mêmes vecteurs de mots
         abstract_encoder = None
@@ -457,7 +486,8 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
 
         # 1. les tokens BERT de chaque titre (téléchargé au premier lancement)
         tokenizer = AutoTokenizer.from_pretrained(bert_name)
-        title_words = encode_titles_bert(news, news_index, tokenizer, title_length or BERT_TITLE_LENGTH)
+        title_words = encode_titles_bert(news, news_index, tokenizer, title_length or BERT_TITLE_LENGTH,
+                                         prefix=title_prefix)
 
         # 2. BERT pré-entraîné, sans sa couche « pooler » (on fait notre propre pooling) ;
         # use_kernels=False : sinon, sur GPU, transformers télécharge des « kernels » CUDA pour la GELU
@@ -465,7 +495,7 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
         bert = AutoModel.from_pretrained(bert_name, add_pooling_layer=False, use_kernels=False)
         news_encoder = BertTitleEncoder(bert, dim, bert_trainable_layers, tokenizer.pad_token_id)
         if not multi_view:
-            return FastformerModel(title_words, news_encoder, dim, n_heads, bert_cache)
+            return FastformerModel(title_words, news_encoder, dim, n_heads, bert_cache, candidate_attention)
 
         # 3. multi-vues : l'abstract, avec son pooling mais le même BERT
         abstract_encoder = None
@@ -495,4 +525,4 @@ def build_fastformer(news: pd.DataFrame, news_index: dict[str, int], title_encod
     news_words = torch.cat(parts, dim=1)
     news_encoder = MultiViewEncoder(news_encoder, abstract_encoder, title_words.shape[1], dim,
                                     n_categories, category_dim, pad_id, n_subcategories)
-    return FastformerModel(news_words, news_encoder, dim, n_heads, bert_cache)
+    return FastformerModel(news_words, news_encoder, dim, n_heads, bert_cache, candidate_attention)

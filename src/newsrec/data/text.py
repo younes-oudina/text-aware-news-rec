@@ -120,18 +120,20 @@ def encode_categories(news: pd.DataFrame, news_index: dict[str, int],
 
 
 def encode_titles_bert(news: pd.DataFrame, news_index: dict[str, int], tokenizer,
-                       title_length: int = 32, column: str = "title") -> torch.Tensor:
+                       title_length: int = 32, column: str = "title", prefix: str = "") -> torch.Tensor:
     """Les numéros des tokens BERT de chaque titre (ou d'une autre colonne, ex. column="abstract") :
     un tenseur (len(news_index) + 1, title_length).
 
     Chaque ligne : [CLS] les tokens du texte [SEP], puis le token de padding de BERT
     (tokenizer.pad_token_id, 0 pour bert-base-uncased) ; un texte trop long est coupé, [SEP] gardé.
     Un texte vide et la ligne 0 (l'article de padding) ne contiennent que des tokens de padding.
+    prefix : un texte placé devant chaque titre, ex. "query: " pour E5, qui a été entraîné avec.
     """
     tokens = torch.full((len(news_index) + 1, title_length), tokenizer.pad_token_id, dtype=torch.long)
 
     texts = news[column].tolist()
-    encoded = tokenizer(texts, max_length=title_length, truncation=True, padding="max_length")
+    encoded = tokenizer([prefix + text for text in texts], max_length=title_length, truncation=True,
+                        padding="max_length")
 
     for news_id, text, numbers in zip(news.index, texts, encoded["input_ids"]):
         if not text.strip():
