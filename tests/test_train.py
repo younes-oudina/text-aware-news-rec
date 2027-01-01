@@ -667,7 +667,7 @@ CONFIG_FILES = [path for path in sorted(CONFIGS_DIR.glob("*.yaml")) if path.read
 def save_text_run(run_dir, name, model_args):
     """Un lancement du modèle de texte `name`, avec les réglages qu'un modèle hybride a pour lui."""
     text_args = {key: value for key, value in model_args.items()
-                 if key not in ["text_model", "gate_shown", "memory_hours", "delay_hours"]}
+                 if key not in ["text_model", "gate_shown", "memory_hours", "delay_hours", "use_seen_today"]}
     model = build_model(name, make_data(), NEWS_INDEX, **text_args)
     return save_run(run_dir, {"model": name, "model_args": text_args}, model)
 
@@ -801,7 +801,8 @@ def contract_batch():
     candidates = torch.tensor([[1, 4, 5], [6, 2, 0]])
     return {"history": history, "history_mask": history != 0, "candidates": candidates,
             "popularity": torch.tensor([[0.5, -1.0, 0.0], [2.0, 0.1, 0.0]]),      # pour le modèle hybride
-            "times_shown": torch.tensor([[3.0, 100.0, 0.0], [20.0, 0.0, 0.0]])}
+            "times_shown": torch.tensor([[3.0, 100.0, 0.0], [20.0, 0.0, 0.0]]),
+            "seen_today": torch.tensor([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])}
 
 
 @pytest.mark.parametrize("name", MODELS)
@@ -1168,8 +1169,12 @@ def test_main_hybrid_apprend_sur_valid_les_autres_modeles_sur_le_train(monkeypat
     assert received == [(10, 10), (20, 10)]                              # make_data : 20 impressions de train, 10 de valid
 
 
-def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path):
-    _, run_dir = run_hybrid(monkeypatch, tmp_path, "--test")
+@pytest.mark.parametrize("use_seen_today", [False, True])
+def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path, use_seen_today):
+    model_args = {"text_model": "fastformer", "gate_shown": 5, "memory_hours": 6, "delay_hours": 1, **TEXT_ARGS}
+    if use_seen_today:                                               # sinon le réglage n'est pas écrit, comme avant
+        model_args["use_seen_today"] = True
+    _, run_dir = run_hybrid(monkeypatch, tmp_path, "--test", model_args=model_args)
     valid = pd.read_csv(run_dir / "valid.csv", index_col=0)
     expected = pd.read_csv(run_dir / "test.csv", index_col=0)
 
@@ -1177,6 +1182,7 @@ def test_main_hybrid_recharge_et_run_test_comme_train_test(monkeypatch, tmp_path
     model = load_model(run_dir, data, NEWS_INDEX)
     assert isinstance(model, HybridModel)
     assert (model.gate_shown, model.memory_hours, model.delay_hours) == (5, 6, 1)
+    assert model.use_seen_today == use_seen_today == ("seen_weight" in torch.load(run_dir / "model.pt"))
     data = data_for_model(model, data, NEWS_INDEX)
     again = evaluate_model(model, data.valid, NEWS_INDEX, train_clicks(data.train), desc=None)
     assert again["AUC"].tolist() == pytest.approx(valid["AUC"].tolist(), nan_ok=True)
@@ -1208,7 +1214,8 @@ def test_main_hybrid_interrompu_puis_resume(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("name, expected", [("hybrid", "fastformer_minilm_multi_view"),
-                                            ("hybrid_roberta", "fastformer_roberta_multi_view")])
+                                            ("hybrid_roberta", "fastformer_roberta_multi_view"),
+                                            ("hybrid_roberta_seen_today", "fastformer_roberta_multi_view")])
 def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages(name, expected):
     hybrid = yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
     args = hybrid["model_args"]
@@ -1218,5 +1225,13 @@ def test_yaml_hybrid_le_modele_de_texte_avec_ses_reglages(name, expected):
     assert hybrid["max_history"] == text["max_history"]
     popularity = {key: args.pop(key) for key in ["gate_shown", "memory_hours", "delay_hours"]}
     assert popularity == {"gate_shown": 100, "memory_hours": 3, "delay_hours": 0.5}
+    assert args.pop("use_seen_today", False) == (name == "hybrid_roberta_seen_today")
     assert args.pop("bert_cache") is False and text["model_args"].pop("bert_cache") is True
     assert args == text["model_args"]                                    # sinon, ses poids ne se rechargent pas
+
+
+def test_yaml_hybrid_roberta_seen_today_ne_change_que_ce_reglage():
+    configs = {name: yaml.safe_load((CONFIGS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
+               for name in ["hybrid_roberta", "hybrid_roberta_seen_today"]}
+    assert configs["hybrid_roberta_seen_today"]["model_args"].pop("use_seen_today") is True
+    assert configs["hybrid_roberta_seen_today"] == configs["hybrid_roberta"]   # l'écart entre les deux vient de lui

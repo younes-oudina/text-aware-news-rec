@@ -2,7 +2,7 @@
 
 Pas de négatifs tirés : un exemple = une impression avec TOUS ses candidats.
 Le modèle s'appelle comme à l'entraînement, par model_scores : model(history, history_mask, candidates)
--> (B, C), avec en plus popularity et times_shown pour le modèle hybride.
+-> (B, C), avec en plus popularity, times_shown et seen_today pour le modèle hybride.
 
     clicks = train_clicks(data.train)
     evaluate_model(model, data.valid, news_index, clicks)
@@ -41,7 +41,7 @@ class EvalDataset(Dataset):
         self.histories = [to_idx(h) for h in behaviors["history"]]
         self.candidates = [to_idx(c) for c in behaviors["candidates"]]
         self.labels = [np.array(y, dtype=np.int64) for y in behaviors["labels"]]
-        # popularity et times_shown, si elles sont dans les données (modèle hybride)
+        # popularity, times_shown et seen_today, si elles sont dans les données (modèle hybride)
         self.extra = {key: list(behaviors[key]) for key in POPULARITY_COLUMNS if key in behaviors}
 
         # par défaut : la taille du plus long historique (comme TrainDataset)

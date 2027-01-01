@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from newsrec.data.mind import MindData
-from newsrec.data.popularity import add_popularity
+from newsrec.data.popularity import POPULARITY_COLUMNS, add_popularity
 from newsrec.data.sampling import TrainDataset
 from newsrec.evaluate import EvalDataset, collate, model_scores, score_impressions
 
@@ -137,16 +137,17 @@ def test_add_popularity_rien_ne_vient_du_futur():
     changed = data.test.assign(labels=[[1 - y for y in labels] for labels in data.test["labels"]])
     after = add_popularity(data._replace(test=changed), NEWS_INDEX)
     for name in ["train", "valid"]:
-        for column in ["popularity", "times_shown"]:
+        for column in POPULARITY_COLUMNS:
             assert values(getattr(after, name), column) == values(getattr(before, name), column)
     assert values(after.test, "popularity") != values(before.test, "popularity")
+    assert values(after.test, "seen_today") == values(before.test, "seen_today")      # ne regarde aucun clic
 
 
 def test_add_popularity_ne_modifie_pas_les_donnees_recues():
     data = make_data()
     result = add_popularity(data, NEWS_INDEX)
     assert "popularity" not in data.train and "times_shown" not in data.test
-    pd.testing.assert_frame_equal(result.test.drop(columns=["popularity", "times_shown"]), data.test)
+    pd.testing.assert_frame_equal(result.test.drop(columns=POPULARITY_COLUMNS), data.test)
 
 
 def test_add_popularity_sans_valid():
@@ -155,12 +156,53 @@ def test_add_popularity_sans_valid():
     assert values(data.test, "times_shown") == [[2, 2, 0]]            # sans l'impression de valid
 
 
+# --- seen_today : déjà montré à cet utilisateur aujourd'hui --------------------------------
+
+def test_seen_today_calcule_a_la_main():
+    rows = [("U1", "2019-11-14 08:00", ["N1", "N2"]),
+            ("U1", "2019-11-14 08:30", ["N1", "N3"]),            # 30 minutes pile après 8 h : pas encore compté
+            ("U1", "2019-11-14 08:31", ["N1", "N3"]),            # N1 montré à 8 h ; 8 h 30, c'est trop récent
+            ("U2", "2019-11-14 09:30", ["N1", "N2"]),            # un autre utilisateur : rien vu
+            ("U1", "2019-11-14 23:59", ["N1", "N2", "N3", "N4"]),
+            ("U1", "2019-11-15 00:35", ["N1", "N4"])]            # un autre jour : on repart de zéro
+    df = pd.DataFrame({"user_id": [user for user, _, _ in rows],
+                       "time": pd.to_datetime([time for _, time, _ in rows]),
+                       "candidates": [ids for _, _, ids in rows],
+                       "labels": [[1] + [0] * (len(ids) - 1) for _, _, ids in rows]})
+    data = add_popularity(MindData(None, df[:3], None, df[3:]), NEWS_INDEX, delay_hours=0.5)
+    assert values(data.train, "seen_today") == [[0, 0], [0, 0], [1, 0]]
+    assert values(data.test, "seen_today") == [[0, 0], [3, 1, 2, 0], [0, 0]]     # compte aussi les affichages du train
+
+
+def test_seen_today_sans_delai_une_impression_ne_se_compte_pas_elle_meme():
+    df = impressions(("08:00", ["N1", "N2"], [1, 0]), ("08:00", ["N1", "N3"], [1, 0]), ("08:01", ["N1", "N4"], [0, 1]))
+    data = add_popularity(MindData(None, df[:2], None, df[2:]), NEWS_INDEX, delay_hours=0)
+    assert values(data.train, "seen_today") == [[0, 0], [0, 0]]                  # à la même seconde
+    assert values(data.test, "seen_today") == [[2, 0]]
+
+
+def test_seen_today_comme_un_calcul_direct():
+    # 3 utilisateurs, 2 jours, des impressions dans le désordre : le calcul direct les relit toutes à chaque fois
+    rng = np.random.default_rng(3)
+    frames = [df.assign(user_id=[f"U{k}" for k in rng.integers(0, 3, len(df))],
+                        time=df["time"] + pd.to_timedelta(rng.integers(0, 2, len(df)), unit="D"))
+              for df in random_data(seed=1)[1:]]
+    data = add_popularity(MindData(None, *frames), NEWS_INDEX)
+    everything = pd.concat([data.train, data.valid, data.test])
+    for row in everything.itertuples():
+        same = [other for other in everything.itertuples() if other.user_id == row.user_id
+                and other.time.date() == row.time.date() and other.time < row.time - pd.Timedelta(minutes=30)]
+        assert list(row.seen_today) == [sum(n in other.candidates for other in same) for n in row.candidates]
+    assert max(max(x) for x in everything["seen_today"]) > 3          # le test compare autre chose que des zéros
+
+
 # --- des données au modèle : TrainDataset, EvalDataset, collate, model_scores ---------------
 
 def with_columns(df):
-    """Des colonnes faciles à suivre : popularity = 10 × le numéro de l'article, times_shown = 100 × son numéro."""
+    """Des colonnes faciles à suivre : 10, 100 et 1000 × le numéro de l'article."""
     numbers = [np.array([NEWS_INDEX[n] for n in ids], dtype=np.float32) for ids in df["candidates"]]
-    return df.assign(popularity=[10 * x for x in numbers], times_shown=[100 * x for x in numbers])
+    return df.assign(popularity=[10 * x for x in numbers], times_shown=[100 * x for x in numbers],
+                     seen_today=[1000 * x for x in numbers])
 
 
 def test_train_dataset_chaque_candidat_garde_ses_nombres():
@@ -175,7 +217,8 @@ def test_train_dataset_chaque_candidat_garde_ses_nombres():
         assert torch.equal(item["candidates"], plain[i]["candidates"])        # les mêmes tirages qu'avant
         assert item["popularity"].tolist() == (10 * item["candidates"]).tolist()
         assert item["times_shown"].tolist() == (100 * item["candidates"]).tolist()
-        assert item["popularity"].dtype == item["times_shown"].dtype == torch.float32
+        assert item["seen_today"].tolist() == (1000 * item["candidates"]).tolist()
+        assert {item[key].dtype for key in POPULARITY_COLUMNS} == {torch.float32}
 
 
 def test_les_datasets_sans_les_colonnes_ne_changent_pas():
@@ -190,6 +233,7 @@ def test_collate_complete_les_nombres_par_des_zeros():
     batch = collate([dataset[0], dataset[1]])
     assert batch["popularity"].tolist() == [[30, 40, 0], [10, 30, 50]]
     assert batch["times_shown"].tolist() == [[300, 400, 0], [100, 300, 500]]
+    assert batch["seen_today"].tolist() == [[3000, 4000, 0], [1000, 3000, 5000]]
 
 
 class SumModel(nn.Module):

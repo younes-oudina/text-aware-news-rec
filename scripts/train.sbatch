@@ -24,7 +24,8 @@
 # avec RoBERTa-base, une seule étape : configs/fastformer_roberta.yaml (titre seul) ou
 # configs/fastformer_roberta_multi_view.yaml (titre + catégorie + sous-catégorie).
 # Texte + popularité récente, une fois fastformer_minilm_multi_view entraîné : configs/hybrid.yaml ;
-# avec RoBERTa, une fois fastformer_roberta_multi_view entraîné : configs/hybrid_roberta.yaml.
+# avec RoBERTa, une fois fastformer_roberta_multi_view entraîné : configs/hybrid_roberta.yaml, ou
+# configs/hybrid_roberta_seen_today.yaml (avec, en plus, « déjà montré à cet utilisateur aujourd'hui »).
 # Si .venv-gpu existe déjà, télécharger seulement les modèles de langue, sans toucher à l'environnement :
 #
 #   bash scripts/train.sbatch --download

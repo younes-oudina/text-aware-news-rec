@@ -23,8 +23,8 @@ batch. Chaque candidat est noté séparément, donc sa position ne renseigne pas
 Le tirage utilise le générateur de PyTorch : `torch.manual_seed(...)` rend l'entraînement
 reproductible, y compris avec plusieurs workers dans le DataLoader (à nombre fixé).
 
-Si les données ont les colonnes popularity et times_shown (data/popularity.py, pour le modèle hybride),
-le batch les a aussi : (128, 5), un nombre par candidat, dans le même ordre que candidates.
+Si les données ont les colonnes popularity, times_shown et seen_today (data/popularity.py, pour le modèle
+hybride), le batch les a aussi : (128, 5), un nombre par candidat, dans le même ordre que candidates.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class TrainDataset(Dataset):
                 clicks.extend((row, positive) for positive in candidates[labels == 1])
         self.clicks = np.array(clicks, dtype=np.int64).reshape(-1, 2)
 
-        # modèle hybride : popularity et times_shown, rangées comme self.clicks et self.negatives
+        # modèle hybride : les colonnes de popularity.py, rangées comme self.clicks et self.negatives
         self.extra = {}
         for key in POPULARITY_COLUMNS:
             if key in behaviors:

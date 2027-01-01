@@ -1,0 +1,40 @@
+# Modèle hybride avec RoBERTa, plus « déjà montré aujourd'hui » :
+#     uv run train --config configs/hybrid_roberta_seen_today.yaml
+# Score = a × texte + g × (b × popularité + c) + d × log(1 + vu), avec la porte g = affichages / (affichages + 100)
+# et vu = le nombre de fois que cet article a déjà été montré à cet utilisateur, plus tôt le même jour.
+# Un article déjà montré est moins cliqué : le poids d appris est négatif, l'article descend dans le classement.
+# Les 30 dernières minutes (delay_hours) ne comptent pas : dans MIND, elles donneraient la réponse (une fuite,
+# expliquée dans src/newsrec/data/popularity.py).
+# Les mêmes réglages que hybrid_roberta.yaml, avec use_seen_today en plus.
+# Partir d'une autre graine de RoBERTa : --init-from <son dossier dans results/>.
+# Seuls les 4 poids a, b, c et d sont appris, sur valid (pourquoi : voir hybrid.yaml).
+# Environ 40 minutes sur le CPU, 5 sur un GPU : presque tout le temps passe à lire les articles avec RoBERTa.
+model: hybrid
+init_from: fastformer_roberta_multi_view   # son dernier lancement terminé (ou un dossier précis de results/)
+epochs: 3
+batch_size: 128
+lr: 0.003           # 4 poids seulement : d met 3 époques à arriver vers -1, les autres une seule
+patience: 2         # arrêt anticipé : après 2 époques de suite sans meilleure AUC sur valid
+n_negatives: 4      # négatifs tirés pour chaque clic
+weight_decay: 0.0   # régularisation L2 des poids (0 = aucune)
+max_history: 50     # clics les plus récents gardés dans l'historique
+seed: 0
+device: auto        # auto = le GPU s'il y en a un, sinon le CPU ; ou cpu, cuda
+model_args:
+  use_seen_today: true           # ajoute d × log(1 + vu)
+  # la popularité et la porte
+  gate_shown: 100                # nombre d'affichages qui ouvre la porte à moitié (g = 0,5)
+  memory_hours: 3                # mémoire du taux de clic récent : une impression vieille de 3 h compte pour 0,37
+  delay_hours: 0.5               # un clic n'est connu que 30 minutes après l'affichage ; le même délai pour vu
+  # le modèle de texte et ses réglages, les mêmes que dans configs/fastformer_roberta_multi_view.yaml
+  text_model: fastformer_roberta_multi_view
+  bert_name: roberta-base
+  bert_trainable_layers: 2
+  bert_cache: false              # chaque article n'est lu qu'une fois : pas besoin du cache
+  title_length: 32
+  use_abstract: false
+  use_category: true
+  use_subcategory: true
+  category_dim: 100
+  dim: 256
+  n_heads: 16

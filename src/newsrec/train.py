@@ -260,8 +260,8 @@ def build_model(name: str, data: MindData, news_index: dict[str, int], **model_a
         return build_fastformer(data.news, news_index, multi_view=True, **model_args)
     if name == "hybrid":   # un modèle de texte déjà entraîné (init_from) et figé, plus la popularité récente
         # ses propres réglages ; tous les autres sont ceux du modèle de texte
-        hybrid_args = {key: model_args.pop(key) for key in ["gate_shown", "memory_hours", "delay_hours"]
-                       if key in model_args}
+        hybrid_args = {key: model_args.pop(key)
+                       for key in ["gate_shown", "memory_hours", "delay_hours", "use_seen_today"] if key in model_args}
         text_name = model_args.pop("text_model", "fastformer_minilm_multi_view")
         text_args = {"bert_cache": False, **model_args}   # chaque article n'est lu qu'une fois : pas de cache
         return HybridModel(build_model(text_name, data, news_index, **text_args), **hybrid_args)
@@ -422,7 +422,7 @@ def main():
     data = data_for_model(model, data, news_index)
 
     # 3. l'entraînement (la popularité n'a rien à entraîner)
-    # modèle hybride : ses 3 poids s'apprennent sur valid, car son modèle de texte a déjà vu les clics du train
+    # modèle hybride : ses 3 ou 4 poids s'apprennent sur valid, car son modèle de texte a déjà vu les clics du train
     train = data.valid if isinstance(model, HybridModel) else data.train
     history = None
     if len(list(model.parameters())) > 0:

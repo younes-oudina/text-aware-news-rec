@@ -3,6 +3,8 @@
 Pas besoin des données MIND : 6 articles, un petit Fastformer tiré au hasard comme modèle de texte.
 """
 
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -52,10 +54,10 @@ CANDIDATES = torch.tensor([[1, 4, 5], [6, 2, 0]])
 POPULARITY = torch.tensor([[0.5, -1.0, 2.0], [1.0, 0.0, 0.0]])
 
 
-def scores(model, times_shown):
-    """Les scores du modèle hybride sur ce petit batch, avec ces nombres d'affichages."""
+def scores(model, times_shown, seen_today=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))):
+    """Les scores du modèle hybride sur ce petit batch, avec ces nombres d'affichages (en tout, à cet utilisateur)."""
     with torch.no_grad():
-        return model(HISTORY, HISTORY != 0, CANDIDATES, POPULARITY, torch.tensor(times_shown))
+        return model(HISTORY, HISTORY != 0, CANDIDATES, POPULARITY, torch.tensor(times_shown), torch.tensor(seen_today))
 
 
 def text_scores(model):
@@ -113,12 +115,60 @@ def test_hybrid_historique_vide_la_popularite_departage():
     assert result.tolist() == pytest.approx([0.9 * 2 * 1.0, 0, 0], abs=1e-6)
 
 
+# --- déjà montré à cet utilisateur aujourd'hui (use_seen_today) -----------------------------
+
+def test_hybrid_seen_today_calcule_a_la_main():
+    model = make_model(gate_shown=100, use_seen_today=True)
+    set_weights(model, a=2, b=3, c=1)
+    with torch.no_grad():
+        model.seen_weight.fill_(-1.5)
+    without = scores(model, [[0.0, 100.0, 900.0], [0.0, 0.0, 0.0]])
+    result = scores(model, [[0.0, 100.0, 900.0], [0.0, 0.0, 0.0]], [[0.0, 1.0, 3.0], [0.0, 0.0, 7.0]])
+
+    expected = [[0, -1.5 * math.log(2), -1.5 * math.log(4)],        # montré 0, 1 et 3 fois : d × log(1 + vu)
+                [0, 0, -1.5 * math.log(8)]]
+    assert torch.allclose(result - without, torch.tensor(expected), atol=1e-5)
+    assert without[0, 1].item() == pytest.approx(2 * text_scores(model)[0, 1].item() - 1, abs=1e-5)   # comme sans d
+
+
+def test_hybrid_sans_use_seen_today_la_colonne_ne_compte_pas():
+    model = make_model()
+    set_weights(model, a=1, b=1, c=0)
+    times_shown = [[0.0, 100.0, 900.0], [5.0, 5.0, 0.0]]
+    assert torch.equal(scores(model, times_shown), scores(model, times_shown, [[5.0, 0.0, 2.0], [1.0, 9.0, 0.0]]))
+
+
+def test_hybrid_fit_apprend_qu_un_article_deja_montre_est_moins_clique():
+    # chaque utilisateur voit deux articles, puis les deux mêmes et un nouveau, mélangés : il clique le nouveau
+    rng = np.random.default_rng(0)
+    rows = []
+    for i in range(30):
+        first, second, new = [str(n) for n in rng.permutation(list(NEWS_INDEX))[:3]]
+        for minute, ids in [(0, [first, second]), (45, [str(n) for n in rng.permutation([first, second, new])])]:
+            rows.append({"impression_id": len(rows), "user_id": f"U{i}", "history": ["N2", "N3"],
+                         "time": pd.Timestamp("2019-11-14") + pd.Timedelta(minutes=minute),
+                         "candidates": ids, "labels": [int(n == new) for n in ids]})
+    data = make_data()._replace(valid=pd.DataFrame(rows))
+
+    aucs = {}
+    for use_seen_today in [False, True]:
+        model = make_model(use_seen_today=use_seen_today)
+        ready = data_for_model(model, data, NEWS_INDEX)
+        second_look = ready.valid[ready.valid["candidates"].str.len() == 3]       # là où il y a un clic
+        fit(model, second_look, second_look, NEWS_INDEX, epochs=5, batch_size=4, lr=0.3, verbose=False)
+        aucs[use_seen_today] = evaluate_model(model, second_look, NEWS_INDEX, desc=None).loc["tous", "AUC"]
+    assert model.seen_weight.item() < 0                             # déjà montré = moins bien classé
+    assert aucs[True] == 1.0 and aucs[False] < 0.9
+
+
 # --- le texte est figé ---------------------------------------------------------------------
 
-def test_hybrid_seuls_trois_poids_sont_appris():
-    model = make_model()
-    trained = [name for name, p in model.named_parameters() if p.requires_grad]
-    assert trained == ["text_weight", "popularity_weight", "bias"]
+def test_hybrid_seuls_trois_ou_quatre_poids_sont_appris():
+    def trained(model):
+        return [name for name, p in model.named_parameters() if p.requires_grad]
+
+    assert trained(make_model()) == ["text_weight", "popularity_weight", "bias"]
+    assert trained(make_model(use_seen_today=True)) == ["text_weight", "popularity_weight", "bias", "seen_weight"]
 
 
 def test_hybrid_fit_apprend_la_popularite_sans_toucher_au_texte():
@@ -164,8 +214,9 @@ def test_hybrid_chaque_article_n_est_encode_qu_une_fois(monkeypatch):
 def test_build_model_hybrid_ses_reglages_et_ceux_du_texte():
     default = make_model()
     assert (default.gate_shown, default.memory_hours, default.delay_hours) == (100, MEMORY_HOURS, DELAY_HOURS)
-    model = make_model(gate_shown=5, memory_hours=6, delay_hours=1)
-    assert (model.gate_shown, model.memory_hours, model.delay_hours) == (5, 6, 1)
+    assert default.use_seen_today is False                      # les lancements enregistrés avant n'ont que 3 poids
+    model = make_model(gate_shown=5, memory_hours=6, delay_hours=1, use_seen_today=True)
+    assert (model.gate_shown, model.memory_hours, model.delay_hours, model.use_seen_today) == (5, 6, 1, True)
     assert model.text_model.user_encoder.fastformer.query.out_features == 8       # dim=8 : pour le texte
 
 
